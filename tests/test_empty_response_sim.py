@@ -112,5 +112,22 @@ def test_a_word_that_merely_contains_the_evidence_is_not_a_citation():
 
 
 def test_tool_calls_written_as_text_are_flagged():
-    for leaked in ('<tool_call>\n<function=loki_query>', '<tool_call>loki_query<arg_key>q</arg_key>'):
+    for leaked in ('<tool_call>\n<function=loki_query>', '<tool_call>loki_query<arg_key>q</arg_key>',
+                   # Muse Glimmer's shape, verbatim from a CFOP-840 trial.
+                   '<atem:function_calls>\n<atem:invoke name="loki_query">\n'
+                   '<atem:parameter name="query">{ }</atem:parameter>\n</atem:invoke>',
+                   '<invoke name="prometheus_query">'):
         assert sim.score_answer(leaked, sim.SCENARIOS['loki-healthy'])['tool_markup_in_answer']
+
+
+def _agent_constant(name):
+    src = (REPO_ROOT / "agent" / "agent.py").read_text()
+    m = re.search(r'^' + name + r' = (.+?)\n\n', src, re.S | re.M)
+    assert m, f"agent.py's {name} moved; update this guard"
+    return eval(m.group(1), {'EMPTY_RESPONSE_NUDGE': sim.NUDGE})
+
+
+def test_the_nudges_are_the_wording_that_ships():
+    # A sim that nudges in its own words measures a prompt nobody runs.
+    assert sim.NUDGE == _agent_constant('EMPTY_RESPONSE_NUDGE')
+    assert sim.FINAL_NUDGE == _agent_constant('FINAL_ANSWER_NUDGE')
