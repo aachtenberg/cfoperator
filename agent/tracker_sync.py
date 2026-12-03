@@ -13,6 +13,13 @@ the tracker's backlog, and the outcome flows back here. Rows with a PR get an
 item too (priority high, linked to the PR) but keep their status — the PR
 reconciler still owns them.
 
+The hand-off waits for a check (CFOP-845). Filing on sight put every parked
+row in front of a person, and the re-verification pass that ran an hour later
+then closed 133 of 192 of them on its first look. So while ``queue_reverify``
+is on, a parked row with no PR is held here until that pass has looked once:
+closed, it is never filed; left open, it is filed with the verifier's note.
+The hold has a limit and fails open — see ``decide``.
+
 Functions take the operator (``op``) rather than living on it, the pattern
 ``_dispatch_checklist_followup`` set: the decision table is pure and testable
 against a MagicMock, and agent.py grows four small methods instead of a page.
@@ -26,6 +33,7 @@ from typing import Any, Dict, Optional
 
 from prometheus_client import Counter
 
+from reverify import age_seconds, reverify_state
 from tracker_client import (
     TrackerClientError,
     comment_item as tracker_comment,
@@ -43,9 +51,12 @@ from tracker_item import (
 
 logger = logging.getLogger(__name__)
 
-# action: create | repark | refile | comment | transition | reconcile; outcome:
-# ok | error. ``reconcile`` counts only polls that changed the row (issue
-# done/cancelled); a poll that found the item still open is not an action.
+# action: create | create_unverified | hold | repark | refile | comment |
+# transition | reconcile; outcome: ok | error. ``reconcile`` counts only polls
+# that changed the row (issue done/cancelled); a poll that found the item still
+# open is not an action. ``hold`` is a parked row kept back for its pre-filing
+# check, counted once per row; ``create_unverified`` is one filed because no
+# check came back inside the limit (CFOP-845).
 REMEDIATION_TRACKER = Counter(
     'cfoperator_remediation_tracker_total',
     'Issue-tracker hand-off actions on remediation rows (CFOP-170)',
@@ -66,20 +77,75 @@ def _has_pr(row: Dict[str, Any]) -> bool:
     return bool(str(row.get('pr_url') or '').strip())
 
 
-def decide(row: Dict[str, Any]) -> Optional[str]:
+# Held rows cost no tracker call, so the tick reads this many rows past its
+# per-tick budget rather than let them use it up: ten rows waiting an hour for
+# their check would otherwise stop every poll and transition behind them.
+_HELD_ROOM = 50
+
+_DEFAULT_MAX_HOLD = 7200
+
+
+def awaiting_handoff(row: Dict[str, Any]) -> bool:
+    """A parked row the tick would file and move to ``filed``: no PR, no item."""
+    return (row.get('status') == 'needs-human' and not _has_pr(row)
+            and not tracker_state(row).get('ref'))
+
+
+def prefile_state(row: Dict[str, Any]) -> Dict[str, Any]:
+    """``result.prefile``: when the hold on this row began."""
+    res = row.get('result')
+    pf = res.get('prefile') if isinstance(res, dict) else None
+    return dict(pf) if isinstance(pf, dict) else {}
+
+
+def prefile_max_hold(op) -> Optional[int]:
+    """Seconds a parked row waits for its check before it is filed anyway, or
+    None when nothing is checking: the hold is only worth having while the
+    pass that releases it is running."""
+    if not op._remediation_flag('queue_reverify'):
+        return None
+    rcfg = op.config.get('remediation', {}) if isinstance(op.config, dict) else {}
+    cfg = rcfg.get('reverify') if isinstance(rcfg.get('reverify'), dict) else {}
+    try:
+        return max(0, int(cfg.get('max_hold_seconds', _DEFAULT_MAX_HOLD)))
+    except (TypeError, ValueError):
+        return _DEFAULT_MAX_HOLD
+
+
+def decide(row: Dict[str, Any], *, max_hold: Optional[int] = None,
+           now: Optional[datetime] = None) -> Optional[str]:
     """Which tracker action this row needs now, or None.
 
     The whole lifecycle table in one place, so a test can pin each line of it
     without HTTP: what a row without a ref may trigger (only a create, and only
     while parked or PR-open — never post-hoc), and what a row with a ref owes
     the item when its status moved.
+
+    ``max_hold`` is ``prefile_max_hold``: None means the hand-off is immediate,
+    as it was before CFOP-845. With it, a row awaiting hand-off goes
+    ``hold`` (first sight: stamp when the hold began) → ``wait`` → ``create``
+    once the re-verification pass has looked and left it open. A row that pass
+    closes never comes back here. ``create_unverified`` is the limit: no
+    verdict inside ``max_hold`` and the row is filed as it always was, because
+    an unreachable verifier must not lose a finding. The hold is timed from
+    its own stamp, not from the row's age, so a row re-parked days after it
+    was written still gets its hour.
     """
     status = row.get('status')
     tr = tracker_state(row)
     ref = tr.get('ref')
     synced = tr.get('synced_status')
     if not ref:
-        return 'create' if status in ('needs-human', 'pr-open') else None
+        if status not in ('needs-human', 'pr-open'):
+            return None
+        if max_hold is None or not awaiting_handoff(row):
+            return 'create'
+        if reverify_state(row).get('checked_at'):
+            return 'create'
+        held = age_seconds(prefile_state(row).get('held_since'), now)
+        if held is None:
+            return 'hold'
+        return 'create_unverified' if held >= max_hold else 'wait'
     if status == 'filed':
         return 'reconcile'
     if status == 'needs-human':
@@ -118,15 +184,22 @@ def sync_tracker(op) -> int:
         limit = max(1, int(rcfg.get('max_tracker_per_tick') or 10))
     except (TypeError, ValueError):
         limit = 10
+    max_hold = prefile_max_hold(op)
     try:
-        rows = op.kb.list_remediations_for_tracker(limit=limit)
+        rows = op.kb.list_remediations_for_tracker(
+            limit=limit if max_hold is None else limit + _HELD_ROOM)
     except Exception as e:
         logger.error(f"Tracker sync list failed: {e}", exc_info=True)
         return 0
     acted = 0
+    budget = limit
     for row in rows or []:
         try:
-            acted += sync_tracker_row(op, row, base)
+            if decide(row, max_hold=max_hold) not in ('hold', 'wait'):
+                if budget <= 0:
+                    continue
+                budget -= 1
+            acted += sync_tracker_row(op, row, base, max_hold=max_hold)
         except Exception:  # belt and braces; sync_tracker_row already isolates
             logger.exception("Tracker sync failed for remediation #%s", (row or {}).get('id'))
     if acted:
@@ -134,10 +207,11 @@ def sync_tracker(op) -> int:
     return acted
 
 
-def sync_tracker_row(op, row: Dict[str, Any], base: str) -> int:
+def sync_tracker_row(op, row: Dict[str, Any], base: str, *,
+                     max_hold: Optional[int] = None) -> int:
     """Act on one row per ``decide``. Returns 1 when the row changed, else 0."""
-    action = decide(row)
-    if not action:
+    action = decide(row, max_hold=max_hold)
+    if not action or action == 'wait':
         return 0
     rid = row.get('id')
     status = row.get('status')
@@ -145,7 +219,13 @@ def sync_tracker_row(op, row: Dict[str, Any], base: str) -> int:
     ref = tr.get('ref')
     now = _now()
     try:
-        if action == 'create':
+        if action == 'hold':
+            op.kb.merge_remediation_result(rid, {'prefile': {'held_since': now}})
+            logger.info(f"Remediation #{rid} held for its pre-filing check")
+        elif action in ('create', 'create_unverified'):
+            if action == 'create_unverified':
+                logger.warning(f"Remediation #{rid} got no pre-filing check within "
+                               f"{max_hold}s; filing it unchecked")
             item = build_item(row, console_base_url=op._console_base_url())
             got = tracker_create(base, item)
             tr = {'backend': got.get('backend'), 'ref': got['ref'], 'url': got.get('url'),

@@ -265,6 +265,51 @@ def test_an_unparseable_stamp_does_not_pin_a_row_as_fresh():
     assert rv.is_due(row, min_age=3600, recheck_after=86400) is True
 
 
+# ---- a parked row held for its check before filing (CFOP-845) ----------------
+
+def _held(**over):
+    row = _row(status="needs-human", result={"prefile": {"held_since": _ago(600)}})
+    row.update(over)
+    return row
+
+
+def test_a_held_row_is_due_once_it_is_old_enough():
+    assert rv.is_due(_held(), min_age=3600, recheck_after=86400, prefile=True) is True
+    assert rv.is_due(_held(created_at=_ago(60)), min_age=3600, recheck_after=86400,
+                     prefile=True) is False
+
+
+def test_a_parked_row_is_only_due_for_the_pre_filing_pass():
+    assert rv.is_due(_held(), min_age=3600, recheck_after=86400) is False
+
+
+@pytest.mark.parametrize("over", [
+    {"pr_url": "https://x/pull/1"},                              # filed at once, never held
+    {"result": {"tracker": {"ref": "R1"}}},                      # already an issue
+    {"result": {"reverify": {"checked_at": _ago(30), "verdict": "open"}}},  # looked at: one pass
+    {"status": "queued"},
+])
+def test_what_the_pre_filing_pass_leaves_alone(over):
+    assert rv.is_due(_held(**over), min_age=3600, recheck_after=86400, prefile=True) is False
+
+
+def test_an_open_verdict_keeps_its_note_on_the_row():
+    """Before filing there is no issue to comment on, so the row carries it."""
+    op = _op(response='{"verdict": "open", "note": "still unreachable"}')
+    assert rv.reverify_row(op, _held(), max_iterations=10) == "open"
+    state = op.kb.merge_remediation_result.call_args.args[1]["reverify"]
+    assert "still unreachable" in state["note"] and state["checked_at"]
+
+
+def test_parked_rows_are_only_read_while_the_hand_off_is_on():
+    op = _op(rows=[_held()])
+    assert rv._held_rows(op) == []                 # queue_tracker off: nothing holds them
+    op.config["remediation"]["queue_tracker"] = True
+    assert [r["id"] for r in rv._held_rows(op)] == [117]
+    op._tracker_url = lambda: ""
+    assert rv._held_rows(op) == []
+
+
 # ---- the tick ---------------------------------------------------------------
 
 def test_tick_is_a_no_op_when_the_flag_is_off():

@@ -136,11 +136,12 @@ measured differently:
   before it is published. It runs the tool loop, so it is in the request, token
   and loop-stop counters, and the per-sweep counts are on the
   `sweep.verify_findings` span ([METRICS.md](METRICS.md#sweep-finding-verification)).
-- **Re-verification** (CFOP-185) re-checks filed rows against live state. It
-  runs the tool loop too; its outcomes are
-  `cfoperator_remediation_reverify_total{outcome}` and each pass is a
-  `reverify` trace. It fails open, so `skipped` is rows left filed, not a
-  stopped pipeline.
+- **Re-verification** (CFOP-185) re-checks a row against live state, before it
+  is filed to the tracker (CFOP-845) and again once it is. It runs the tool
+  loop too; its outcomes are
+  `cfoperator_remediation_reverify_total{outcome, stage}` and each pass is a
+  `reverify` trace. It fails open, so `skipped` is rows left as they were, not
+  a stopped pipeline.
 
 ## Reading the dashboards
 

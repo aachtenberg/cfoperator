@@ -582,6 +582,10 @@ cfoperator_remediation_queue{status="filed"}
 
 # Re-verifying what was filed (CFOP-185): filed rows re-checked against live state
 cfoperator_remediation_reverify_total{outcome="rejected"}
+# The same pass before the hand-off (CFOP-845): issues that never had to be filed
+sum(increase(cfoperator_remediation_reverify_total{stage="prefile",outcome=~"resolved|rejected"}[7d]))
+# ...and rows filed with no check, because none came back inside the limit
+sum(increase(cfoperator_remediation_tracker_total{action="create_unverified"}[7d]))
 
 # The dedupe funnel (CFOP-538): who decided each enqueue, and what
 sum by (path, decision, tier) (increase(cfoperator_dedupe_decisions_total[1d]))
@@ -662,9 +666,10 @@ shipped several examples that could never match.
 | `cfoperator_remediation_judge_total` | `verdict` | `confirm`, `downgrade`, `reject`, `unavailable`, `unparseable`, `self-review-skipped`, `refused` |
 | `cfoperator_remediation_executor_spawned_total` | `result` | `ok`, `capped`, `failed` |
 | `cfoperator_remediation_outcome_total` | `outcome` | `resolved`, `rejected` |
-| `cfoperator_remediation_tracker_total` | `action` | `create`, `repark`, `refile`, `comment`, `transition`, `reconcile` |
+| `cfoperator_remediation_tracker_total` | `action` | `create`, `create_unverified`, `hold`, `repark`, `refile`, `comment`, `transition`, `reconcile` |
 | `cfoperator_remediation_tracker_total` | `outcome` | `ok`, `error` |
 | `cfoperator_remediation_reverify_total` | `outcome` | `resolved`, `rejected`, `open`, `skipped` |
+| `cfoperator_remediation_reverify_total` | `stage` | `prefile` (the row was held, not yet an issue), `filed` |
 | `cfoperator_dedupe_decisions_total` | `path` | `investigation`, `sweep-fallback`, `summary`, `chat`, `console` |
 | `cfoperator_dedupe_decisions_total` | `decision` | `new`, `fold`, `suppress` |
 | `cfoperator_dedupe_decisions_total` | `tier` | `node`, `target`, `identifier`, `key`, `model`, `""` (a new row) |

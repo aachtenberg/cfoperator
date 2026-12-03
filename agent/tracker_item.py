@@ -92,6 +92,26 @@ def console_url(console_base_url: str, row: Dict[str, Any]) -> str:
     return f"{base}/remediations#{row.get('id')}" if base else ""
 
 
+def prefile_check(row: Dict[str, Any]) -> Optional[str]:
+    """What the pre-filing check (CFOP-845) said about this row, or None when
+    there was no such check to wait for.
+
+    A row reaches the tracker after that check either because a verifier
+    looked and found the recommendation still stands, in which case its note
+    is the most useful thing in the item, or because none answered inside the
+    limit. The reader should be able to tell which, so the second case says so
+    rather than saying nothing.
+    """
+    res = _result(row)
+    rv = res.get("reverify") if isinstance(res.get("reverify"), dict) else {}
+    note = str(rv.get("note") or "").strip()
+    if rv.get("checked_at") and note:
+        return scrub(note)[:2000]
+    if isinstance(res.get("prefile"), dict) and not rv.get("checked_at"):
+        return "No check came back before the limit, so this was filed unchecked."
+    return None
+
+
 def build_body(row: Dict[str, Any], *, console_url: str = "") -> str:
     p = _payload(row)
     pr_url = str(row.get("pr_url") or "").strip()
@@ -110,6 +130,10 @@ def build_body(row: Dict[str, Any], *, console_url: str = "") -> str:
         lines.append(f"- **Reporting LLM:** `{p.get('provider')}`")
     if p.get("source"):
         lines.append(f"- **Source:** {p.get('source')}")
+
+    checked = None if pr_url else prefile_check(row)
+    if checked:
+        lines += ["", "## Checked before filing", checked]
 
     rec = str(p.get("recommendation") or p.get("title") or "").strip()
     lines += ["", "## Recommendation", scrub(rec)[:6000] if rec else "—"]
