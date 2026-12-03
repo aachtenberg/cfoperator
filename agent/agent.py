@@ -1894,10 +1894,11 @@ _CIRCUIT_STATE_VALUE = {'closed': 0, 'open': 1, 'half_open': 2}
 # `kind` says what came back: `empty` (no tool calls, no text) or
 # `tool_call_text` (a tool call written out as the answer, CFOP-841). The
 # `disposition` label keeps two very different signals apart:
-#   nudged    - first empty of the turn. EMPTY_RESPONSE_NUDGE sent, one bonus
+#   nudged    - first unusable final of the turn, either kind.
+#               EMPTY_RESPONSE_NUDGE sent, one bonus
 #               round granted; the benchmark recovered 19/19 this way. A
 #               formatting quirk the loop absorbs.
-#   exhausted - second empty. EmptyLLMResponseError raised and the provider
+#   exhausted - second unusable final. EmptyLLMResponseError raised and the provider
 #               chain rotates. The model failing the task, at the cost of a
 #               whole extra provider attempt.
 # Collapsing them into one number cannot distinguish "gemma4 needs a second

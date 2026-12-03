@@ -457,8 +457,8 @@ Both take the same path, so the queries below count both unless they filter on
 
 | Value | What happened | How to read it |
 |---|---|---|
-| `nudged` | First empty of the turn. `EMPTY_RESPONSE_NUDGE` was appended and one bonus round granted. | A formatting quirk the loop absorbs — the benchmark recovered 19/19 this way. Costs one extra round-trip. |
-| `exhausted` | Second empty. `EmptyLLMResponseError` raised, provider chain rotates. | The model failing the task. Costs a whole extra provider attempt. |
+| `nudged` | First unusable final of the turn (empty, or a tool call written as text). `EMPTY_RESPONSE_NUDGE` was appended and one bonus round granted. | A formatting quirk the loop absorbs — the benchmark recovered 19/19 this way. Costs one extra round-trip. |
+| `exhausted` | Second unusable final. `EmptyLLMResponseError` raised, provider chain rotates. | The model failing the task. Costs a whole extra provider attempt. |
 
 ```promql
 # What fraction of tool-loop calls needed a second prompt, per model
