@@ -17,7 +17,9 @@ Faithful to production:
     from the deployed pod's ToolRegistry.get_schemas())
   - same investigation system prompt skeleton incl. STATUS/RECOMMENDATION
     contract (agent.py ~1028) and a similar-investigations block
-  - temperature 0.7, max 10 iterations, tools withheld on final iteration
+  - temperature 0.7, max 10 iterations, tools withheld on final iteration,
+    which is told it is final (CFOP-841; --no-final-nudge for the loop before)
+  - a final answer that is empty, or a tool call written as text, is nudged
   - memoization stub for repeated identical read-only calls
   - tool results serialized/truncated like _serialize_tool_result (6000 chars)
 
@@ -34,7 +36,7 @@ Usage:
         [--url http://ubuntu-llm-01:11434] \
         [--models gemma4:26b,qwen3.6:27b,glm-4.7-flash:latest] \
         [--trials 10] [--scenarios all] [--prompt production] [--think low] \
-        [--num-ctx 40960] [--final-nudge] \
+        [--num-ctx 40960] [--no-final-nudge] \
         [--output benchmarks/empty_response_sim_results.jsonl]
 """
 
@@ -56,12 +58,27 @@ NUDGE = ("You have gathered enough data. Do NOT call any more tools. "
          "Respond NOW with a short summary of what you found, followed by your "
          "final answer in exactly the format the instructions above require.")
 
-# agent.FINAL_ANSWER_NUDGE. Production sends it on the forced final turn only to
-# OpenAI-compatible providers; for Ollama it just withholds the tools and says
-# nothing. --final-nudge sends it on Ollama's final turn too, to measure whether
-# a model that answers that silent turn with another tool call (written as text)
-# would conclude if told to (CFOP-840).
+# agent.FINAL_ANSWER_NUDGE, which production sends on Ollama's forced final turn
+# since CFOP-841. Before that the turn only withheld the tools and said nothing;
+# --no-final-nudge reproduces that loop, which every run up to CFOP-840 measured.
 FINAL_NUDGE = "FINAL STEP — " + NUDGE
+
+# agent.TOOL_CALL_AS_TEXT: a final answer that starts with a tool call written
+# out as text. Production treats it as it treats an empty answer (CFOP-841), so
+# the nudge retry here fires on it too. Not TOOL_MARKUP below, which searches
+# the whole answer and is for scoring.
+TOOL_CALL_AS_TEXT = re.compile(
+    r'\s*(?:<tool_call\b|<function=|<[\w:]*function_calls>|<[\w:]*invoke\s+name=)',
+    re.I)
+
+
+def unusable_final_kind(text):
+    """agent.unusable_final_kind: 'empty', 'tool_call_text', or None."""
+    if not (text or '').strip():
+        return 'empty'
+    if TOOL_CALL_AS_TEXT.match(text):
+        return 'tool_call_text'
+    return None
 
 MEMOIZABLE = frozenset({
     'k8s_get_pods', 'k8s_get_nodes', 'k8s_get_deployments', 'k8s_get_events',
@@ -542,7 +559,8 @@ def extract_status(response_text):
 
 def nudge_retry(url, model, tools, messages, retries, offer_tools, think=None,
                 num_ctx=None):
-    """On an empty final answer, append an explicit nudge and re-ask.
+    """On an empty final answer, or one that is a tool call written as text,
+    append an explicit nudge and re-ask.
 
     Returns (recovered_text or '', attempts_used, rounds_log). offer_tools
     controls whether the retry request still presents the tool schemas —
@@ -569,16 +587,18 @@ def nudge_retry(url, model, tools, messages, retries, offer_tools, think=None,
         rounds.append({'attempt': attempt,
                        'tool_calls': [tc['function']['name'] for tc in tool_calls],
                        'content_len': len(content)})
-        if content:
+        if not unusable_final_kind(content):
             return content, attempt, rounds
         # If it tried to call tools instead of answering, refuse and re-nudge.
+        # (Production nudges once and then rotates the provider chain; a
+        # second attempt here is the sim's own, and nudge_attempts records it.)
         msgs.append({'role': 'assistant', 'content': content})
     return '', retries, rounds
 
 
 def run_trial(url, model, tools, trial_idx, nudge_retries=0, nudge_with_tools=False,
               scenario_name='loki-healthy', prompt='legacy', think=None,
-              num_ctx=None, final_nudge=False):
+              num_ctx=None, final_nudge=True):
     scenario = SCENARIOS[scenario_name]
     if prompt == 'production':
         system_prompt = production_prompt(scenario['trigger'], scenario['alert_info'],
@@ -673,13 +693,14 @@ def run_trial(url, model, tools, trial_idx, nudge_retries=0, nudge_with_tools=Fa
         'hit_iteration_limit': hit_limit,
         'response_len': len(ft),
         'empty_response': len(ft.strip()) == 0,
+        'unusable_final': unusable_final_kind(ft),
         'has_status_line': 'status:' in ft.lower(),
         'extracted_status': extract_status(ft),
         'rounds': rounds,
         'response_head': ft[:400],
     }
 
-    if result['empty_response'] and nudge_retries > 0:
+    if result['unusable_final'] and nudge_retries > 0:
         recovered, attempts, nudge_rounds = nudge_retry(
             url, model, tools, messages, nudge_retries, nudge_with_tools, think, num_ctx)
         result.update({
@@ -692,7 +713,8 @@ def run_trial(url, model, tools, trial_idx, nudge_retries=0, nudge_with_tools=Fa
             'nudge_response_head': recovered[:400],
         })
 
-    # Score the answer production would keep: the nudge's, when the first was empty.
+    # Score the answer production would keep: the nudge's, when the first was
+    # empty or a tool call written as text.
     answer = recovered if result.get('nudge_recovered') else ft
     result.update(score_answer(answer, scenario))
     result['invented_tools'] = sorted({n for n in called if n not in known_tools})
@@ -714,7 +736,8 @@ def main():
     ap.add_argument('--schemas', default='benchmarks/investigation_tool_schemas.json')
     ap.add_argument('--output', default='benchmarks/empty_response_sim_results.jsonl')
     ap.add_argument('--nudge-retries', type=int, default=0,
-                    help='on empty final answer, nudge-and-retry up to N times')
+                    help='on a final answer that is empty or a tool call written as '
+                         'text, nudge-and-retry up to N times (production: 1)')
     ap.add_argument('--nudge-with-tools', action='store_true',
                     help='keep tool schemas in the nudge retry request')
     ap.add_argument('--scenarios', default='loki-healthy',
@@ -725,9 +748,9 @@ def main():
     ap.add_argument('--think', default=None,
                     help="send ollama 'think' (true/false or low/medium/high); unset = "
                          "omit it, as production does")
-    ap.add_argument('--final-nudge', action='store_true',
+    ap.add_argument('--final-nudge', action=argparse.BooleanOptionalAction, default=True,
                     help="say FINAL STEP on the tool-less last turn, as production does "
-                         "for hosted providers but not for ollama")
+                         "since CFOP-841; --no-final-nudge is the loop before it")
     ap.add_argument('--num-ctx', type=int, default=None,
                     help="send options.num_ctx; unset = the server's default window. "
                          "Use it to hold a candidate on one card (CFOP-840)")
@@ -766,11 +789,11 @@ def main():
                         print(f"  trial {i+1}: ERROR {r['error']}", flush=True)
                     else:
                         nudge = ''
-                        if r.get('empty_response') and 'nudge_recovered' in r:
+                        if 'nudge_recovered' in r:
                             nudge = (f" | nudge: recovered={r['nudge_recovered']} "
                                      f"attempts={r['nudge_attempts']} "
                                      f"status_line={r.get('nudge_has_status_line')}")
-                        print(f"  trial {i+1}: empty={r['empty_response']} "
+                        print(f"  trial {i+1}: first answer={r['unusable_final'] or 'usable'} "
                               f"status_line={r['has_status_line']} -> {r['final_status']} "
                               f"ok={r['status_ok']} evidence={r['cites_evidence']} "
                               f"({r['tool_calls']} calls, {r['llm_rounds']} rounds, "

@@ -124,10 +124,42 @@ def _agent_constant(name):
     src = (REPO_ROOT / "agent" / "agent.py").read_text()
     m = re.search(r'^' + name + r' = (.+?)\n\n', src, re.S | re.M)
     assert m, f"agent.py's {name} moved; update this guard"
-    return eval(m.group(1), {'EMPTY_RESPONSE_NUDGE': sim.NUDGE})
+    return eval(m.group(1), {'EMPTY_RESPONSE_NUDGE': sim.NUDGE, 're': re})
 
 
 def test_the_nudges_are_the_wording_that_ships():
     # A sim that nudges in its own words measures a prompt nobody runs.
     assert sim.NUDGE == _agent_constant('EMPTY_RESPONSE_NUDGE')
     assert sim.FINAL_NUDGE == _agent_constant('FINAL_ANSWER_NUDGE')
+
+
+def test_the_tool_call_as_text_detector_is_the_one_that_ships():
+    # The sim's nudge retry fires on what production would nudge (CFOP-841).
+    shipped = _agent_constant('TOOL_CALL_AS_TEXT')
+    assert (sim.TOOL_CALL_AS_TEXT.pattern, sim.TOOL_CALL_AS_TEXT.flags) == \
+        (shipped.pattern, shipped.flags)
+
+
+def test_the_detector_splits_the_recorded_answers_cleanly():
+    """Every answer on record that is a tool call written as text is caught by
+    the production detector, and no real answer is: a real answer thrown away
+    costs a round and can cost the investigation."""
+    shipped = _agent_constant('TOOL_CALL_AS_TEXT')
+    caught = kept = 0
+    for path in sorted((REPO_ROOT / "benchmarks").glob("empty_response_sim_*.jsonl")):
+        for line in path.read_text().splitlines():
+            row = json.loads(line) if line.strip() else {}
+            answer = row.get('answer')  # the full text; older runs kept only a head
+            if not answer or not answer.strip():
+                continue
+            is_call = bool(shipped.match(answer))
+            # The scorer searches the whole answer, so it is the wider net.
+            assert is_call == bool(sim.TOOL_MARKUP.search(answer)), \
+                f"{path.name} {row.get('scenario')} #{row.get('trial')}: {answer[:120]!r}"
+            if is_call:
+                assert 'status:' not in answer.lower(), f"{path.name}: a verdict would be lost"
+                caught += 1
+            else:
+                kept += 1
+    assert caught >= 76 and kept >= 145, (caught, kept)
+

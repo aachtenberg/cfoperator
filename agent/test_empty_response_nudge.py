@@ -7,6 +7,10 @@ cluster). The loop used to return that '' verbatim, and _extract_status('')
 silently classified it as 'monitoring' (investigations #1880/#1884/#1885/
 #1889). These cover the mitigation: one nudge retry with a bonus round,
 then EmptyLLMResponseError so the provider fallback chain rotates.
+
+CFOP-841 added two things, covered at the end: Ollama's forced final round
+now says it is final, and a final answer that is a tool call written as text
+takes the same path as an empty one.
 """
 
 import json
@@ -20,6 +24,10 @@ from prometheus_client import REGISTRY
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from agent import CFOperator, EMPTY_RESPONSE_NUDGE, EmptyLLMResponseError
+
+_agent = sys.modules[CFOperator.__module__]
+FINAL_ANSWER_NUDGE = _agent.FINAL_ANSWER_NUDGE
+unusable_final_kind = _agent.unusable_final_kind
 
 TOOL_SCHEMA = {
     'type': 'function',
@@ -71,12 +79,12 @@ class _FakePost:
                                json=lambda: body)
 
 
-def _run(op, fake, monkeypatch, model='gemma4:26b'):
+def _run(op, fake, monkeypatch, model='gemma4:26b', max_iterations=None):
     monkeypatch.setattr('requests.post', fake)
     return op._chat_with_tools_inner(
         provider_type='ollama', url='http://fake:11434', model=model,
         messages=[{'role': 'user', 'content': 'Investigate this alert: x'}],
-        system_context='You are CFOperator.')
+        system_context='You are CFOperator.', max_iterations=max_iterations)
 
 
 def test_empty_final_is_nudged_once_and_recovers(monkeypatch):
@@ -164,10 +172,11 @@ def test_nonempty_response_unaffected(monkeypatch):
 # immune to increments from the other tests sharing this process.
 
 
-def _empty_finals(model, disposition, provider='ollama'):
+def _empty_finals(model, disposition, provider='ollama', kind='empty'):
     value = REGISTRY.get_sample_value(
         'cfoperator_llm_empty_final_responses_total',
-        {'provider': provider, 'model': model, 'disposition': disposition})
+        {'provider': provider, 'model': model, 'disposition': disposition,
+         'kind': kind})
     return value or 0.0
 
 
@@ -228,6 +237,140 @@ def test_tool_loop_reaches_the_counter(monkeypatch):
 
     assert 'STATUS: resolved' in result['response']
     assert _empty_finals(model, 'nudged') == before + 1
+
+
+# ---- the forced final round says it is final (CFOP-841) --------------------
+#
+# Withholding the tools in silence left the model to work out for itself that
+# the rules had changed. gemma4 answered that turn empty on 37/50 sim
+# investigations and 0/50 once told.
+
+
+def _user_messages(payload):
+    return [m.get('content') for m in payload['messages'] if m.get('role') == 'user']
+
+
+def test_the_forced_final_round_tells_ollama_it_is_final(monkeypatch):
+    op = _operator(max_iterations=2)
+    fake = _FakePost({'gemma4:26b': [
+        _ollama_msg(tool_calls=['k8s_get_pods']),
+        _ollama_msg(content='Loki healthy.\nSTATUS: resolved\nRECOMMENDATION: No action needed'),
+    ]})
+    result = _run(op, fake, monkeypatch)
+    assert 'STATUS: resolved' in result['response']
+    final = fake.payloads[1]
+    assert 'tools' in fake.payloads[0] and 'tools' not in final
+    assert final['messages'][-1] == {'role': 'user', 'content': FINAL_ANSWER_NUDGE}
+    assert _user_messages(final).count(FINAL_ANSWER_NUDGE) == 1
+
+
+def test_a_one_shot_call_is_told_nothing(monkeypatch):
+    # Triage and the classifiers run with max_iterations=1: final on the first
+    # turn by design, with nothing gathered to be told to stop gathering.
+    op = _operator()
+    fake = _FakePost({'gemma4:26b': [_ollama_msg(content='{"action": "ignore"}')]})
+    _run(op, fake, monkeypatch, max_iterations=1)
+    assert _user_messages(fake.payloads[0]) == ['Investigate this alert: x']
+
+
+def test_an_empty_answer_to_the_final_round_still_gets_the_nudge(monkeypatch):
+    op = _operator(max_iterations=2)
+    fake = _FakePost({'gemma4:26b': [
+        _ollama_msg(tool_calls=['k8s_get_pods']),
+        _ollama_msg(content=''),
+        _ollama_msg(content='Loki healthy.\nSTATUS: resolved\nRECOMMENDATION: No action needed'),
+    ]})
+    result = _run(op, fake, monkeypatch)
+    assert 'STATUS: resolved' in result['response']
+    # Told once that it is the final step, then nudged once; never told twice.
+    assert _user_messages(fake.payloads[2])[1:] == [FINAL_ANSWER_NUDGE, EMPTY_RESPONSE_NUDGE]
+
+
+# ---- a tool call written as the answer (CFOP-841) ---------------------------
+#
+# Verbatim from benchmarks/empty_response_sim_cfop840_muse-glimmer-30b-q4.jsonl:
+# what Muse Glimmer returned on the tool-less final round, 50 times in 50.
+MUSE_TOOL_CALL = (
+    '<atem:function_calls>\n<atem:invoke name="loki_query">\n'
+    '<atem:parameter name="query">{container_name=~"loki"} |= "status=503"</atem:parameter>\n'
+    '<atem:parameter name="since">24h</atem:parameter>\n'
+    '<atem:parameter name="limit">100</atem:parameter>\n'
+    '</atem:invoke>\n</atem:function_calls>')
+
+
+@pytest.mark.parametrize('text', [
+    MUSE_TOOL_CALL,
+    '\n  ' + MUSE_TOOL_CALL,
+    '<tool_call>\n<function=loki_query>\n<parameter=query>{}</parameter>',
+    '<tool_call>loki_query<arg_key>q</arg_key>',
+    '<function=k8s_get_pods>{"namespace": "apps"}</function>',
+    '<invoke name="prometheus_query">',
+])
+def test_a_tool_call_written_as_text_is_not_an_answer(text):
+    assert unusable_final_kind(text) == 'tool_call_text'
+
+
+@pytest.mark.parametrize('text', [
+    'Loki healthy.\nSTATUS: resolved\nRECOMMENDATION: No action needed',
+    # Quoting tool syntax is not calling a tool: a console answer about how a
+    # model writes its calls must come back as written.
+    'The model answered with `<tool_call>` instead of a verdict.\nSTATUS: monitoring',
+    'Ran loki_query.\n<atem:function_calls> appeared in the previous output.',
+    '<details>The pod restarted twice.</details>',
+])
+def test_an_answer_that_only_mentions_tool_syntax_is_an_answer(text):
+    assert unusable_final_kind(text) is None
+
+
+def test_nothing_is_empty():
+    assert unusable_final_kind('') == 'empty'
+    assert unusable_final_kind('  \n') == 'empty'
+    assert unusable_final_kind(None) == 'empty'
+
+
+def test_a_tool_call_as_text_is_nudged_once_and_recovers(monkeypatch):
+    op = _operator(max_iterations=2)
+    fake = _FakePost({'muse-glimmer:30b': [
+        _ollama_msg(tool_calls=['k8s_get_pods']),
+        _ollama_msg(content=MUSE_TOOL_CALL),  # final round, tools withheld
+        _ollama_msg(content='Loki healthy.\nSTATUS: resolved\nRECOMMENDATION: No action needed'),
+    ]})
+    result = _run(op, fake, monkeypatch, model='muse-glimmer:30b')
+    assert result['response'].startswith('Loki healthy.')
+    retry = fake.payloads[2]
+    assert 'tools' not in retry
+    assert retry['messages'][-1] == {'role': 'user', 'content': EMPTY_RESPONSE_NUDGE}
+    # The call it wrote is not replayed to it as something it said.
+    assert all(MUSE_TOOL_CALL != m.get('content') for m in retry['messages'])
+
+
+def test_a_second_tool_call_as_text_raises_for_fallback(monkeypatch):
+    op = _operator(max_iterations=2)
+    fake = _FakePost({'muse-glimmer:30b': [
+        _ollama_msg(tool_calls=['k8s_get_pods']),
+        _ollama_msg(content=MUSE_TOOL_CALL),
+        _ollama_msg(content=MUSE_TOOL_CALL),
+    ]})
+    with pytest.raises(EmptyLLMResponseError, match='tool call written as text'):
+        _run(op, fake, monkeypatch, model='muse-glimmer:30b')
+
+
+def test_the_counter_keeps_the_two_kinds_apart(monkeypatch):
+    model = 'counter-probe-kinds'
+    op = _operator(max_iterations=2)
+    fake = _FakePost({model: [
+        _ollama_msg(tool_calls=['k8s_get_pods']),
+        _ollama_msg(content=MUSE_TOOL_CALL),
+        _ollama_msg(content='Healthy.\nSTATUS: resolved\nRECOMMENDATION: No action needed'),
+    ]})
+    before_text = _empty_finals(model, 'nudged', kind='tool_call_text')
+    before_empty = _empty_finals(model, 'nudged')
+
+    _run(op, fake, monkeypatch, model=model)
+
+    assert _empty_finals(model, 'nudged', kind='tool_call_text') == before_text + 1
+    # "Which models write tool calls as text" must not leak into the empties.
+    assert _empty_finals(model, 'nudged') == before_empty
 
 
 if __name__ == "__main__":

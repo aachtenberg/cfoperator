@@ -101,12 +101,18 @@ the `chat` spans whose `cfop.llm.purpose` is `judge` carry the judge's share in
 ## Picking a local model
 
 Some models — gemma4:26b most of all — end the tool loop with a message that
-has neither tool calls nor text. `_handle_empty_final` sends one nudge and
-grants a bonus round; a second empty raises `EmptyLLMResponseError` and rotates
-the provider chain. `cfoperator_llm_empty_final_responses_total{disposition}`
+has neither tool calls nor text. Others, on the forced final turn where no
+tools are offered, write one more tool call out as their answer (Muse Glimmer,
+Nemotron, Flint). Neither is an answer. `_handle_empty_final` sends one nudge
+and grants a bonus round; a second one raises `EmptyLLMResponseError` and
+rotates the provider chain. `cfoperator_llm_empty_final_responses_total{disposition}`
 tells those two apart per model, and it is the number to look at when choosing
 a local model: `nudged` is a formatting quirk the loop absorbs, `exhausted` is
-the model failing the task. The per-model rate queries are in
+the model failing the task. Its `kind` label says which of the two came back.
+Ollama's forced final turn also says it is final (CFOP-841), which took
+gemma4's empty answers to that turn from 37 in 50 to none in the benchmark, so
+a `nudged` rate that stays high after that change is worth a look. The
+per-model rate queries are in
 [METRICS.md](METRICS.md#empty-final-responses). Read them next to latency by
 model. How loops end (`cfoperator_tool_loop_stops_total`) has no model label,
 but every `chat` span carries `cfop.llm.stop_reason`, so
