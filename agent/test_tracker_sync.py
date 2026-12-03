@@ -85,6 +85,84 @@ def test_decide(row, want):
     assert ts.decide(row) == want
 
 
+# --- the same table while a pre-filing check is running (CFOP-845) --------
+
+def _ago(seconds):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+
+
+def _held(seconds, **result):
+    return _row(result={"prefile": {"held_since": _ago(seconds)}, **result})
+
+
+@pytest.mark.parametrize("row, want", [
+    (_row(), "hold"),                                   # first sight
+    # Stamps are made when this file is collected, minutes before the test
+    # runs in a full suite, so these stay well clear of the 7200 s limit.
+    (_held(600), "wait"),
+    (_held(5400), "wait"),
+    (_held(9000), "create_unverified"),                 # the limit: fail open
+    (_held(600, reverify={"checked_at": "2026-12-03T10:00:00+00:00", "verdict": "open"}), "create"),
+    (_row(result={"prefile": {"held_since": "not a date"}}), "hold"),
+    (_row(created_at="2026-01-01T00:00:00+00:00"), "hold"),   # an old row still gets its hour
+    # what the check never holds
+    (_row(status="pr-open", pr_url="https://x/pull/1"), "create"),
+    (_row(status="needs-human", pr_url="https://x/pull/1"), "create"),
+    (_with_ref("needs-human", synced="queued"), "repark"),
+    (_with_ref("needs-human", synced="filed"), "refile"),
+    (_with_ref("filed"), "reconcile"),
+    (_row(status="resolved"), None),
+])
+def test_decide_while_a_check_is_running(row, want):
+    assert ts.decide(row, max_hold=7200) == want
+
+
+def test_the_hold_only_exists_while_the_check_does():
+    op = _op()
+    assert ts.prefile_max_hold(op) is None              # queue_reverify off: file on sight
+    op.config["remediation"]["queue_reverify"] = True
+    assert ts.prefile_max_hold(op) == 7200
+    op.config["remediation"]["reverify"] = {"max_hold_seconds": 900}
+    assert ts.prefile_max_hold(op) == 900
+    op.config["remediation"]["reverify"] = {"max_hold_seconds": "soon"}
+    assert ts.prefile_max_hold(op) == 7200
+
+
+def test_a_held_row_is_stamped_and_the_tracker_is_not_called():
+    op = _op()
+    with patch.object(ts, "tracker_create", return_value=CREATED) as create:
+        assert ts.sync_tracker_row(op, _row(), "http://t", max_hold=7200) == 1
+        assert ts.sync_tracker_row(op, _held(600), "http://t", max_hold=7200) == 0
+    create.assert_not_called()
+    op.kb.update_remediation_status.assert_not_called()
+    (rid, patch_), = [c.args for c in op.kb.merge_remediation_result.call_args_list]
+    assert rid == 42 and list(patch_) == ["prefile"] and patch_["prefile"]["held_since"]
+
+
+def test_a_row_filed_unchecked_is_counted_apart():
+    from prometheus_client import REGISTRY
+
+    def count(action):
+        return REGISTRY.get_sample_value('cfoperator_remediation_tracker_total',
+                                         {'action': action, 'outcome': 'ok'}) or 0.0
+
+    before = count('create_unverified'), count('create')
+    with patch.object(ts, "tracker_create", return_value=CREATED):
+        assert ts.sync_tracker_row(_op(), _held(9000), "http://t", max_hold=7200) == 1
+    assert (count('create_unverified'), count('create')) == (before[0] + 1, before[1])
+
+
+def test_the_tick_reads_past_held_rows_only_while_it_holds_any():
+    op = _op(per_tick=3)
+    ts.sync_tracker(op)
+    op.kb.list_remediations_for_tracker.assert_called_once_with(limit=3)
+    op = _op(per_tick=3)
+    op.config["remediation"]["queue_reverify"] = True
+    ts.sync_tracker(op)
+    op.kb.list_remediations_for_tracker.assert_called_once_with(limit=3 + ts._HELD_ROOM)
+
+
 def test_decide_never_bounces_a_transition_the_tracker_caused():
     row = _with_ref("resolved", synced="filed")
     row["result"]["resolved_by"] = "tracker"

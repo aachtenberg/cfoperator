@@ -589,7 +589,7 @@ given up on. Now the row is **handed off**.
 
 | row | tracker item | row after |
 |---|---|---|
-| `needs-human`, no PR | created, **priority low** | `filed` — out of the active list, into the console's *Filed to tracker* section with its key |
+| `needs-human`, no PR | created, **priority low**, once the [pre-filing check](#checked-before-it-is-filed-cfop-845) has passed it | `filed` — out of the active list, into the console's *Filed to tracker* section with its key |
 | `needs-human` with a PR, or `pr-open` | created, **priority high**, linked to the PR | unchanged; a `pr-open` row stays the PR reconciler's, a `needs-human` one stays parked |
 | `filed`, item marked done in the tracker | — | `resolved` (`result.resolved_by = tracker`) |
 | `filed`, item cancelled or deleted | — | `rejected` |
@@ -701,14 +701,51 @@ Toggleable live from the console like the other queue flags (the `re-verify`
 chip), so it is wired through `REMEDIATION_FLAGS`, `CFOperator._REMEDIATION_FLAGS`
 and `FLAG_LABEL` alike.
 
+#### Checked before it is filed (CFOP-845)
+
+Re-checking after the hand-off means every row becomes an issue first. Over 30
+days on the homelab fleet that was 192 issues, and the pass closed **133** of
+them on its first look, a median of 1.2 hours after the row was written: 80
+diagnoses that were never true and 53 conditions that had cleared. Somebody
+still had to read each one.
+
+So while `queue_reverify` is on, the hand-off waits for that same pass:
+
+| step | what happens |
+|---|---|
+| the tracker tick sees a `needs-human` row with no PR and no item | stamps `result.prefile.held_since` and leaves it parked (`action="hold"`) |
+| the row is `min_age_seconds` old | the re-verification tick checks it, ahead of any filed row |
+| verdict `resolved` or `rejected` | the row closes with the note (and the learning). **No item is ever created** |
+| verdict `open` | the verdict and note land on `result.reverify`; the next tracker tick files the row, and the item opens with a *Checked before filing* section |
+| no verdict within `max_hold_seconds` of the stamp | the row is filed unchecked (`action="create_unverified"`), its item says so, and the pass re-checks it later as a filed row |
+
+It fails open for the same reason the pass does: no eligible peer, an
+unreachable one or an unparseable answer must never lose a finding. The hold is
+timed from its own stamp rather than the row's age, so a row re-parked days
+after it was written still gets its check.
+
+What is not held: a row with a PR (filed at once, priority high), a row that
+already has an item and parks again, and everything when `queue_reverify` is
+off or no tracker is configured.
+
+The rule is in `tracker_sync.decide()`, not in the SQL that lists rows for the
+tick. Held rows cost no tracker call, so the tick reads past them instead of
+letting them use up `max_tracker_per_tick`. A held row stays `needs-human`; the
+console says it is being re-checked rather than adding a status for an hour's
+wait.
+
+Measure it with `cfoperator_remediation_reverify_total{stage="prefile"}`: a
+`resolved` or `rejected` there is an issue that was never filed.
+
 Config: `remediation.queue_reverify` (off by default, `remediate` scope),
 `max_reverify_per_tick` (2), `remediation.reverify.min_age_seconds` (3600, so a
-row the tracker just filed is not re-read against evidence the investigation
-just wrote), `recheck_after_seconds` (86400, so an `open` row rotates daily
-rather than every tick), `max_iterations` (10), and
+row is not re-read against evidence the investigation just wrote),
+`recheck_after_seconds` (86400, so an `open` row rotates daily rather than
+every tick), `max_iterations` (10), `max_hold_seconds` (7200, the longest a row
+waits for its pre-filing check), and
 `ooda.remediation_reverify_interval_seconds` (900). The tick is
 `agent/reverify.py`; state lands on `result.reverify`. Counter:
-`cfoperator_remediation_reverify_total{outcome}`.
+`cfoperator_remediation_reverify_total{outcome, stage}`.
 
 Agent side: `remediation.tracker.url` / `CFOP_TRACKER_URL`,
 `remediation.tracker.console_url` / `CFOP_CONSOLE_URL` (the public console

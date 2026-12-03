@@ -769,12 +769,18 @@ remediation:
   # transitions the item on whichever backend holds it. A rejection also writes
   # an `antipattern` learning, so the reporting model retrieves the correction
   # next time. Fails OPEN: anything short of a clear verdict leaves the row.
+  # While it is on, the same pass also runs BEFORE the hand-off (CFOP-845): a
+  # parked row with no PR is held back from the tracker until the pass has
+  # looked once. Closed, it is never filed; left open, it is filed with the
+  # verifier's note. A row with no verdict after `max_hold_seconds` is filed
+  # unchecked, as it would have been.
   queue_reverify: false
   max_reverify_per_tick: 2      # frontier tool-calls, so deliberately small
   reverify:
-    min_age_seconds: 3600       # leave a just-filed row alone; its evidence is fresh
+    min_age_seconds: 3600       # leave a just-written row alone; its evidence is fresh
     recheck_after_seconds: 86400  # an `open` row rotates daily, not every tick
     max_iterations: 10          # tool rounds per row
+    max_hold_seconds: 7200      # longest a row waits for its check before it is filed anyway
   # CFOP-545: the dedupe model step. When the cfop-dedupe tiers say an enqueue
   # is new and open rows exist, ask a model whether it is the same fix as one
   # of them, reworded (the class no exact tier can match). Asked outside the

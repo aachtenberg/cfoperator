@@ -437,10 +437,19 @@ function stateHints(r){
   const manual = r.remediation_class==='manual', live = !TERMINAL.has(r.status);
   const out = [];
   if(manual) out.push(`<div class="p-hint">Manual: nothing for the executor to run. Reclassify it, or do it by hand and Resolve.</div>`);
+  if(heldForCheck(r)) out.push(`<div class="p-hint" title="A second model re-checks the row against the live system about an hour after it was written. If the problem is gone or was never there, the row closes and no issue is filed.">Being re-checked before it is filed. Nothing to do yet.</div>`);
   if(r.status===FILED) out.push(`<div class="p-hint" title="${trackerCopy(r)}">Filed as ${esc(r.tracker_key||'an issue')}. Close it there and this row follows; Resolve here closes the issue.</div>`);
   if(!manual&&safeUrl(r.pr_url)&&live) out.push(`<div class="p-hint">PR open: merge it and this row resolves, close it and the row is rejected. No Approve here: the executor would open a second PR.</div>`);
   if(!manual&&!safeUrl(r.pr_url)&&safeUrl(r.named_pr_url)&&live) out.push(`<div class="p-hint">The recommendation names a PR no row tracks. If it is the fix, merge it and Resolve; Approve would open another.</div>`);
   return out.join('');
+}
+
+// A parked row the tracker tick is holding back for its pre-filing check
+// (CFOP-845): it has the hold's stamp, no verdict yet and no issue.
+function heldForCheck(r){
+  const res=r.result||{}, rv=res.reverify||{};
+  return r.status==='needs-human' && !safeUrl(r.pr_url) && !r.tracker_key
+    && !!res.prefile && !rv.checked_at;
 }
 
 // The long things, folded and closed: the model's report (markdown, with the

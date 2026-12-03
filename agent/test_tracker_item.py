@@ -98,6 +98,31 @@ def test_body_renders_steps_observed_and_pr_link():
     assert "PR: https://github.com/o/r/pull/9" in body and "waits for a human merge" in body
 
 
+# --- what the pre-filing check said (CFOP-845) ----------------------------
+
+def test_body_opens_with_what_the_pre_filing_check_found():
+    row = _row(result={"prefile": {"held_since": "2026-12-03T10:00:00+00:00"},
+                       "reverify": {"checked_at": "2026-12-03T11:05:00+00:00", "verdict": "open",
+                                    "note": "Automated re-verification (deepseek/deepseek-v4-pro).\n\n"
+                                            "df still shows / at 97%, token=abc123"}})
+    body = build_body(row)
+    assert "## Checked before filing" in body and "df still shows / at 97%" in body
+    assert "abc123" not in body                       # scrubbed like the rest
+    assert body.index("## Checked before filing") < body.index("## Recommendation")
+
+
+def test_body_says_so_when_no_check_came_back():
+    body = build_body(_row(result={"prefile": {"held_since": "2026-12-03T10:00:00+00:00"}}))
+    assert "## Checked before filing" in body and "filed unchecked" in body
+
+
+def test_body_says_nothing_about_a_check_that_was_never_running():
+    assert "Checked before filing" not in build_body(_row())
+    # A row with a PR is never held, whatever is on its result.
+    row = _row(pr_url="https://x/pull/1", result={"prefile": {"held_since": "t"}})
+    assert "Checked before filing" not in build_body(row)
+
+
 def test_body_is_capped():
     body = build_body(_row(payload={"recommendation": "x" * 10000, "steps": ["y" * 5000] * 5}))
     assert len(body) <= BODY_MAX and body.endswith("(truncated)")

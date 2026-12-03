@@ -574,8 +574,8 @@ const GLOSSARY={
     queue_drain:"Claims queued rows and starts an executor for each. The executor opens a pull request; you still merge it. Off, queued rows wait.",
     queue_reap:"Recovers rows whose executor died. An expired claim goes back to queued, or to needs-human once its attempts are used up.",
     queue_verify:"Follows open pull requests. A merged PR resolves its row; a PR closed without merging rejects it. Off, pr-open rows stay where they are.",
-    queue_tracker:"Files needs-human rows that have no PR to the issue tracker and moves them to filed. Rows with a PR get an issue too. A row then follows its issue: done resolves it, cancelled rejects it.",
-    queue_reverify:"Re-checks filed rows against the live system, with read-only tools, and closes the ones that fixed themselves or were never true. Without a clear verdict a row is left alone.",
+    queue_tracker:"Files needs-human rows that have no PR to the issue tracker and moves them to filed; with re-verify on, only after the row has been re-checked. Rows with a PR get an issue too. A row then follows its issue: done resolves it, cancelled rejects it.",
+    queue_reverify:"Re-checks a row against the live system, with read-only tools, before it is filed and again once it is. Closes the ones that fixed themselves or were never true, so they never become an issue. Without a clear verdict a row is filed as usual.",
     node_action_enabled:"Lets host fixes run. A node-action whose change record a human has merged runs its allowlisted commands over SSH. Off, those rows stay queued.",
     model_dedupe:"When the exact-match checks call a new row new, asks a model whether it is the same fix as an open row, reworded. On its own this only records the answer on the row.",
     model_dedupe_fold:"Lets that answer act: the new row is folded into the open row the model named. Needs model-dedupe on."

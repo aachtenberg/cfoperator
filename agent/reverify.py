@@ -46,6 +46,16 @@ parking risks an unreviewed change to a live cluster. Here, the row is already
 parked and the issue already filed: an unavailable verifier, an unparseable
 verdict or a raising tool costs one more cycle, and closing a row wrongly loses
 a real problem. So anything short of a clear answer leaves the row filed.
+
+**Before the hand-off too (CFOP-845).** The pass used to see a row only after
+it was filed, an hour later, and over 30 days it closed 133 of the 192 rows it
+was handed on its first look: 80 that were never true and 53 that had cleared.
+Each of those had already become an issue for somebody to read. So the same
+pass now also takes a parked row the tracker tick is holding back
+(``tracker_sync.awaiting_handoff``), at the same age. Closed, it never becomes
+an issue. Left open, it is filed with the verifier's note in the body. Still
+fail-open: the hold has a limit (``max_hold_seconds``) and a row nobody could
+check is filed as it always was.
 """
 
 from __future__ import annotations
@@ -67,8 +77,14 @@ logger = logging.getLogger(__name__)
 # symbol would make the cycle real.
 REMEDIATION_REVERIFY = Counter(
     'cfoperator_remediation_reverify_total',
-    'Re-verification passes over filed remediation rows, by outcome',
-    ['outcome'])
+    'Re-verification passes over remediation rows, by outcome and by whether '
+    'the row had been filed yet',
+    ['outcome', 'stage'])
+
+# `stage`: was the row already an issue when the pass looked? A close at
+# `prefile` is an issue that never had to be created (CFOP-845).
+STAGE_PREFILE = 'prefile'
+STAGE_FILED = 'filed'
 
 # Verdicts the pass may return. 'open' is not a failure: it is the verifier
 # saying the recommendation still stands, or that it could not settle the
@@ -152,7 +168,7 @@ def reverify_state(row: Dict[str, Any]) -> Dict[str, Any]:
     return dict(rv) if isinstance(rv, dict) else {}
 
 
-def _age_seconds(value: Any, now: Optional[datetime] = None) -> Optional[float]:
+def age_seconds(value: Any, now: Optional[datetime] = None) -> Optional[float]:
     """Seconds since an ISO-8601 stamp, or None when it cannot be read.
 
     A stamp that will not parse returns None and every caller reads that as
@@ -173,22 +189,33 @@ def _age_seconds(value: Any, now: Optional[datetime] = None) -> Optional[float]:
     return ((now or datetime.now(timezone.utc)) - stamp).total_seconds()
 
 
-def is_due(row: Dict[str, Any], *, min_age: int, recheck_after: int,
-           now: Optional[datetime] = None) -> bool:
-    """Whether this filed row is worth a pass right now.
+def _awaiting_handoff(row: Dict[str, Any]) -> bool:
+    # Deferred: tracker_sync imports this module for its clock.
+    from tracker_sync import awaiting_handoff
+    return awaiting_handoff(row)
 
-    Two clocks. ``min_age`` keeps the tick off a row the tracker only just
-    filed -- the condition has had no time to change and the pass would only
-    confirm what the investigation already said. ``recheck_after`` rotates
-    rows that came back ``open``, so a genuinely open row is re-checked
-    occasionally rather than every tick.
+
+def is_due(row: Dict[str, Any], *, min_age: int, recheck_after: int,
+           now: Optional[datetime] = None, prefile: bool = False) -> bool:
+    """Whether this row is worth a pass right now.
+
+    A filed row always qualifies; with ``prefile`` so does a parked row the
+    tracker tick is holding for this pass (CFOP-845).
+
+    Two clocks. ``min_age`` keeps the tick off a row that was only just
+    written -- the condition has had no time to change and the pass would only
+    confirm what the investigation already said. It is also what lets a
+    transient clear before anything is filed. ``recheck_after`` rotates rows
+    that came back ``open``, so a genuinely open row is re-checked occasionally
+    rather than every tick; for a held row it means one pass, since ``open``
+    releases it to the tracker.
     """
-    if row.get('status') != 'filed':
+    if row.get('status') != 'filed' and not (prefile and _awaiting_handoff(row)):
         return False
-    age = _age_seconds(row.get('created_at'), now)
+    age = age_seconds(row.get('created_at'), now)
     if age is not None and age < min_age:
         return False
-    checked = _age_seconds(reverify_state(row).get('checked_at'), now)
+    checked = age_seconds(reverify_state(row).get('checked_at'), now)
     if checked is not None and checked < recheck_after:
         return False
     return True
@@ -379,10 +406,13 @@ def apply_verdict(op, row: Dict[str, Any], verdict: Dict[str, Any],
         # The row stays exactly as it is. The issue still learns what was
         # checked -- that is the whole reason this runs in-process rather than
         # as an outside script, which has no way to say anything without
-        # closing the row.
+        # closing the row. A row checked before its hand-off has no issue to
+        # comment on yet, so the note rides on the row and the tracker tick
+        # puts it in the item's body (CFOP-845).
+        state['note'] = note
         op.kb.merge_remediation_result(rid, {'reverify': state})
         _comment_on_item(op, row, note)
-        logger.info(f"Re-verification left remediation #{rid} filed")
+        logger.info(f"Re-verification left remediation #{rid} open")
         return VERDICT_OPEN
 
     if verdict['verdict'] == VERDICT_RESOLVED:
@@ -462,7 +492,7 @@ def _reverify_row(op, row: Dict[str, Any], *, max_iterations: int) -> Optional[s
     rid = row.get('id')
     peers = eligible_peers(op, row)
     if not peers:
-        logger.info(f"No eligible re-verification peer for remediation #{rid}; leaving it filed")
+        logger.info(f"No eligible re-verification peer for remediation #{rid}; leaving it as it is")
         tracing.annotate({'cfop.reverify.skip_reason': 'no_peer'})
         return None
 
@@ -500,14 +530,14 @@ def _reverify_row(op, row: Dict[str, Any], *, max_iterations: int) -> Optional[s
         verdict = parse_verdict((result or {}).get('response') or '')
         if not verdict:
             logger.warning(f"Re-verification of remediation #{rid} returned no usable "
-                           f"verdict from {provider_type}/{resolved_model}; leaving it filed")
+                           f"verdict from {provider_type}/{resolved_model}; leaving it as it is")
             tracing.annotate({'cfop.reverify.skip_reason': 'no_verdict'})
             return None
         if verdict['verdict'] != VERDICT_OPEN and not verdict['note']:
             # A close with no note leaves the issue with a bare state change
             # and nobody able to see why. Treat it as an unusable answer.
             logger.warning(f"Re-verification of remediation #{rid} returned "
-                           f"{verdict['verdict']} with no note; leaving it filed")
+                           f"{verdict['verdict']} with no note; leaving it as it is")
             tracing.annotate({'cfop.reverify.skip_reason': 'no_note'})
             return None
         # Attributed to the peer that actually answered, never to the one we
@@ -516,13 +546,30 @@ def _reverify_row(op, row: Dict[str, Any], *, max_iterations: int) -> Optional[s
         return apply_verdict(op, row, verdict, provider_type, resolved_model)
 
     logger.warning(f"No re-verification peer could be reached for remediation #{rid}; "
-                   f"leaving it filed")
+                   f"leaving it as it is")
     tracing.annotate({'cfop.reverify.skip_reason': 'unreachable'})
     return None
 
 
+def _held_rows(op) -> List[Dict[str, Any]]:
+    """Parked rows the tracker tick is holding back for this pass.
+
+    Only while the hand-off itself is on: with no tracker there is nothing to
+    hold a row back from, and re-checking every parked row would be a new
+    behaviour nobody asked this flag for.
+    """
+    try:
+        if not (op._remediation_flag('queue_tracker') and op._tracker_url()):
+            return []
+        parked = op.kb.list_remediations(status='needs-human', limit=100)
+    except Exception as exc:
+        logger.warning(f"Could not list parked rows for the pre-filing check: {exc}")
+        return []
+    return [r for r in parked or [] if _awaiting_handoff(r)]
+
+
 def reverify_filed_rows(op) -> int:
-    """The tick: re-check the filed rows that are due. Returns rows acted on."""
+    """The tick: re-check the rows that are due. Returns rows acted on."""
     if not op._remediation_flag('queue_reverify'):
         return 0
     rcfg = op.config.get('remediation', {}) if isinstance(op.config, dict) else {}
@@ -544,24 +591,32 @@ def reverify_filed_rows(op) -> int:
         return 0
 
     due = [r for r in rows if is_due(r, min_age=min_age, recheck_after=recheck_after)]
-    if not due:
-        return 0
     # Oldest-checked first, so a backlog rotates instead of the same few rows
     # absorbing every tick.
     due.sort(key=lambda r: str(reverify_state(r).get('checked_at') or ''))
+    # Held rows go first, oldest first: each one is a hand-off waiting on this
+    # pass and on a limit, where a filed row waits on nothing.
+    held = [r for r in _held_rows(op)
+            if is_due(r, min_age=min_age, recheck_after=recheck_after, prefile=True)]
+    held.sort(key=lambda r: str(r.get('created_at') or ''))
+    held_ids = {r.get('id') for r in held}
+    due = held + [r for r in due if r.get('id') not in held_ids]
+    if not due:
+        return 0
 
     acted = 0
     for row in due[:max_rows]:
+        stage = STAGE_PREFILE if row.get('id') in held_ids else STAGE_FILED
         try:
             outcome = reverify_row(op, row, max_iterations=max_iterations)
         except Exception:
             logger.exception(f"Re-verification of remediation #{row.get('id')} raised")
             outcome = None
-        _count(outcome or 'skipped')
+        _count(outcome or 'skipped', stage)
         if outcome:
             acted += 1
     return acted
 
 
-def _count(outcome: str) -> None:
-    REMEDIATION_REVERIFY.labels(outcome=outcome).inc()
+def _count(outcome: str, stage: str = STAGE_FILED) -> None:
+    REMEDIATION_REVERIFY.labels(outcome=outcome, stage=stage).inc()

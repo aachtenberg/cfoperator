@@ -284,12 +284,16 @@ DEFAULT_CONFIG: dict = {
         # flag. `min_age_seconds` keeps the pass off a row the tracker only
         # just filed; `recheck_after_seconds` rotates rows that came back open
         # so a genuinely open row is revisited daily, not every tick.
+        # CFOP-845: while this is on, the tracker tick also holds a parked row
+        # back until the pass has looked at it once, and `max_hold_seconds` is
+        # how long it waits before filing the row unchecked.
         "queue_reverify": False,
         "max_reverify_per_tick": 2,
         "reverify": {
             "min_age_seconds": 3600,
             "recheck_after_seconds": 86400,
             "max_iterations": 10,
+            "max_hold_seconds": 7200,
         },
         "max_open_prs": 3,
         "max_drain_per_tick": 3,
