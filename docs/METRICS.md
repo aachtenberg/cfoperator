@@ -439,18 +439,26 @@ is recorded `failed` with the message in `findings.error`.
 
 ### Empty Final Responses
 ```promql
-# Tool-loop turns that ended with an empty final message (no tool calls, no
-# text), by what the agent did about it
-cfoperator_llm_empty_final_responses_total{provider="ollama", model="gemma4:26b", disposition="nudged"}
-cfoperator_llm_empty_final_responses_total{provider="ollama", model="gemma4:26b", disposition="exhausted"}
+# Tool-loop turns that ended with a final message the loop could not use, by
+# what came back and what the agent did about it
+cfoperator_llm_empty_final_responses_total{provider="ollama", model="gemma4:26b", disposition="nudged", kind="empty"}
+cfoperator_llm_empty_final_responses_total{provider="ollama", model="gemma4:26b", disposition="exhausted", kind="empty"}
 ```
 
-`disposition` separates two signals that mean different things:
+`kind` says what came back (CFOP-841):
+
+| Value | What came back |
+|---|---|
+| `empty` | No tool calls and no text. |
+| `tool_call_text` | A tool call written out as the answer, by a model that wanted one more tool on a turn that offered none. It starts with the call's opening tag (`<tool_call>`, `<function=...>`, `<x:function_calls>`, `<x:invoke name=...>`); an answer that only quotes such syntax further down is kept. |
+
+Both take the same path, so the queries below count both unless they filter on
+`kind`. `disposition` separates two signals that mean different things:
 
 | Value | What happened | How to read it |
 |---|---|---|
-| `nudged` | First empty of the turn. `EMPTY_RESPONSE_NUDGE` was appended and one bonus round granted. | A formatting quirk the loop absorbs — the benchmark recovered 19/19 this way. Costs one extra round-trip. |
-| `exhausted` | Second empty. `EmptyLLMResponseError` raised, provider chain rotates. | The model failing the task. Costs a whole extra provider attempt. |
+| `nudged` | First unusable final of the turn (empty, or a tool call written as text). `EMPTY_RESPONSE_NUDGE` was appended and one bonus round granted. | A formatting quirk the loop absorbs — the benchmark recovered 19/19 this way. Costs one extra round-trip. |
+| `exhausted` | Second unusable final. `EmptyLLMResponseError` raised, provider chain rotates. | The model failing the task. Costs a whole extra provider attempt. |
 
 ```promql
 # What fraction of tool-loop calls needed a second prompt, per model
@@ -463,6 +471,9 @@ sum by (model) (rate(cfoperator_llm_empty_final_responses_total{disposition="exh
 
 # Models that burn provider rotations on empty finals
 topk(5, sum by (provider, model) (rate(cfoperator_llm_empty_final_responses_total{disposition="exhausted"}[24h])))
+
+# Models that answer with a tool call written as text
+sum by (provider, model) (increase(cfoperator_llm_empty_final_responses_total{kind="tool_call_text"}[7d]))
 ```
 
 `cfoperator_llm_requests_total` is the denominator because it counts once per
@@ -681,6 +692,7 @@ shipped several examples that could never match.
 | `cfoperator_remediation_human_decisions_total` | `decision` | `approve`, `reject` |
 | `cfoperator_event_runtime_deep_reroutes_total` | `from_action` | `escalate`, `investigate` |
 | `cfoperator_llm_empty_final_responses_total` | `disposition` | `nudged`, `exhausted` |
+| `cfoperator_llm_empty_final_responses_total` | `kind` | `empty`, `tool_call_text` |
 | `cfoperator_tool_loop_stops_total` | `reason` | `answered`, `cap`, `stagnation`, `error` |
 
 `cfoperator_node_action_refused_total`'s `binary` is bounded but install-specific:

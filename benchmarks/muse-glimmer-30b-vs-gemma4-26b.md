@@ -6,6 +6,16 @@
 
 ## Verdict: do not switch. gemma4:26b stays primary.
 
+> **Update, same day (CFOP-841).** The reason below, that Muse never answers,
+> is a property of the loop this report measured. The loop now tells Ollama the
+> last round is final and retries an answer that is a tool call written as
+> text. Under it Muse q4 gives a usable answer on 49/50 and the right status on
+> 48/50, against gemma4's 50/50 and 47/50: level on this benchmark, at 66 s
+> against 42 s. The verdict stands for now on speed and context, but this
+> benchmark can no longer separate the two on accuracy. What can is the
+> rejection rate of each model's filed findings in production (CFOP-845;
+> gemma4's is 57% over 30 days). Numbers: `empty_response_sim.md`.
+
 As production runs an investigation today, Muse Glimmer never produces an answer: 0/50 at q4 and
 0/21 at q8. It makes one valid tool call per round for nine rounds, and on the tenth round, where
 the tools are withheld, it writes a tenth tool call as text. That text is not empty, so the

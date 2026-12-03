@@ -1890,19 +1890,22 @@ LLM_FALLBACKS = Counter('cfoperator_llm_fallbacks_total', 'LLM fallback chain ac
 LLM_CIRCUIT_STATE = Gauge('cfoperator_llm_circuit_state', 'LLM chain circuit breaker state: 0 closed, 1 open, 2 half-open (probing)')
 LLM_CIRCUIT_OPENS = Counter('cfoperator_llm_circuit_opens_total', 'Times the LLM chain circuit breaker opened (fail fast) after repeated full-chain failures')
 _CIRCUIT_STATE_VALUE = {'closed': 0, 'open': 1, 'half_open': 2}
-# Empty final responses from the tool loop (see _handle_empty_final). The
+# Final responses the tool loop could not use (see _handle_empty_final).
+# `kind` says what came back: `empty` (no tool calls, no text) or
+# `tool_call_text` (a tool call written out as the answer, CFOP-841). The
 # `disposition` label keeps two very different signals apart:
-#   nudged    - first empty of the turn. EMPTY_RESPONSE_NUDGE sent, one bonus
+#   nudged    - first unusable final of the turn, either kind.
+#               EMPTY_RESPONSE_NUDGE sent, one bonus
 #               round granted; the benchmark recovered 19/19 this way. A
 #               formatting quirk the loop absorbs.
-#   exhausted - second empty. EmptyLLMResponseError raised and the provider
+#   exhausted - second unusable final. EmptyLLMResponseError raised and the provider
 #               chain rotates. The model failing the task, at the cost of a
 #               whole extra provider attempt.
 # Collapsing them into one number cannot distinguish "gemma4 needs a second
 # prompt sometimes" from "gemma4 cannot finish the job". Divide by
 # cfoperator_llm_requests_total (incremented once per _chat_with_tools call,
 # success and error alike) for the per-model rate.
-LLM_EMPTY_FINALS = Counter('cfoperator_llm_empty_final_responses_total', 'Tool-loop turns that ended with an empty final message', ['provider', 'model', 'disposition'])
+LLM_EMPTY_FINALS = Counter('cfoperator_llm_empty_final_responses_total', 'Tool-loop turns that ended with a final message the loop could not use: empty, or a tool call written as text', ['provider', 'model', 'disposition', 'kind'])
 # How each _chat_with_tools loop ended (CFOP-271). `reason`:
 #   answered   - the model stopped calling tools on its own
 #   cap        - the budget ran out and the answer was forced (tools withheld
@@ -2211,6 +2214,31 @@ EMPTY_RESPONSE_NUDGE = (
 # 'monitoring' (CFOP-271). Every caller states its format in the system
 # prompt, which both paths keep, so no caller has to pass a format in.
 FINAL_ANSWER_NUDGE = "FINAL STEP — " + EMPTY_RESPONSE_NUDGE
+
+# A model that wants one more tool on a turn where none are offered has no way
+# to call it, and some write the call out as their answer. That text is not
+# empty, so it used to be returned, stored as the findings and read as
+# 'monitoring' (Muse Glimmer did it on 50/50 capped investigations, CFOP-840;
+# Nemotron and Flint were rejected for the same thing). Anchored at the start
+# on purpose: every case on record is the call and nothing else, and an answer
+# that only quotes tool syntax further down is still an answer. The shapes are
+# the ones seen: <tool_call> / <function=...> (Qwen, Nemotron, Flint) and the
+# namespaced <x:function_calls> / <x:invoke name=...> (Muse Glimmer).
+# benchmarks/empty_response_sim.py carries a copy that a test holds to this.
+TOOL_CALL_AS_TEXT = re.compile(
+    r'\s*(?:<tool_call\b|<function=|<[\w:]*function_calls>|<[\w:]*invoke\s+name=)',
+    re.I)
+
+
+def unusable_final_kind(text) -> Optional[str]:
+    """Why a final answer cannot be used, or None when it can: 'empty' for no
+    text, 'tool_call_text' for a tool call written out as the answer. The
+    return value is LLM_EMPTY_FINALS' `kind` label."""
+    if not (text or '').strip():
+        return 'empty'
+    if TOOL_CALL_AS_TEXT.match(text):
+        return 'tool_call_text'
+    return None
 
 
 class NodeActionPlanRefused(RuntimeError):
@@ -10669,10 +10697,16 @@ Only return the JSON array, no other text."""
     @staticmethod
     def _handle_empty_final(empty_nudge_sent: bool, iteration_budget: int,
                             max_iterations: int, full_messages: list,
-                            provider_type: str, model: str):
+                            provider_type: str, model: str, kind: str = 'empty'):
         """The model ended the tool loop with an empty message — no tool
         calls, no text (gemma4:26b does this on nearly every healthy-cluster
         investigation; see benchmarks/empty_response_sim.py).
+
+        `kind` is unusable_final_kind()'s verdict. A tool call written as text
+        ('tool_call_text') takes the same path as an empty answer: it is no
+        more of an answer, and the nudge says the one thing the model needs to
+        hear, which is to stop calling tools. The text is not appended to the
+        history, as an empty answer is not.
 
         First occurrence: append EMPTY_RESPONSE_NUDGE and grant one bonus
         round (the nudge recovered a well-formed answer 19/19 times in the
@@ -10691,16 +10725,18 @@ Only return the JSON array, no other text."""
 
         Returns the updated (empty_nudge_sent, iteration_budget).
         """
+        what = ('a tool call written as text' if kind == 'tool_call_text'
+                else 'an empty final response')
         if empty_nudge_sent:
             LLM_EMPTY_FINALS.labels(provider=provider_type, model=model,
-                                    disposition='exhausted').inc()
+                                    disposition='exhausted', kind=kind).inc()
             raise EmptyLLMResponseError(
-                f"{provider_type}/{model} returned an empty final response "
+                f"{provider_type}/{model} returned {what} "
                 f"even after the nudge retry")
         LLM_EMPTY_FINALS.labels(provider=provider_type, model=model,
-                                disposition='nudged').inc()
+                                disposition='nudged', kind=kind).inc()
         logger.warning(
-            f"[CHAT] empty final response from {provider_type}/{model} — "
+            f"[CHAT] {what} from {provider_type}/{model} — "
             f"nudging once for an answer")
         full_messages.append({'role': 'user', 'content': EMPTY_RESPONSE_NUDGE})
         return True, min(iteration_budget + 1, max_iterations + 1)
@@ -11640,11 +11676,22 @@ Only return the JSON array, no other text."""
             try:
                 logger.debug(f"[CHAT] iteration {iteration+1}/{max_iterations}, messages count: {len(full_messages)}")
                 # Force a final answer on the last iteration instead of falling
-                # off the end of the loop empty-handed. Ollama/Anthropic: simply
-                # withhold tools — they then return text cleanly. OpenAI-compatible
-                # providers (groq, xai) hard-error ("tool_use_failed") if a
-                # reasoning model emits a tool call while tools are absent — so
-                # for those, keep tools available and nudge with a message.
+                # off the end of the loop empty-handed. Ollama/Anthropic:
+                # withhold tools. OpenAI-compatible providers (groq, xai)
+                # hard-error ("tool_use_failed") if a reasoning model emits a
+                # tool call while tools are absent — so for those, keep tools
+                # available and nudge with a message.
+                #
+                # Ollama is told as well (CFOP-841). Withholding the tools in
+                # silence was meant to be enough and is not: gemma4:26b answered
+                # that turn empty on 37/50 sim investigations and 79 of 222
+                # production loops in a week, and Muse Glimmer answered it with
+                # a tool call written as text on 50/50. With the message gemma4
+                # was empty on 0/50. Only when the loop already ran, though: a
+                # one-shot call (triage, classifiers) is final on its first turn
+                # by design and has gathered nothing to be told to stop
+                # gathering. Anthropic is left silent: 44 loops in the same
+                # week, no empty final.
                 is_final_iteration = (iteration == iteration_budget - 1)
                 is_openai_compat = provider_type in OPENAI_COMPAT_PROVIDERS
                 offered_tools = [] if (is_final_iteration and not is_openai_compat) else tools
@@ -11655,7 +11702,7 @@ Only return the JSON array, no other text."""
                     # cut off by the budget.
                     if iteration > 0 and stats.stop_reason == 'answered':
                         stats.stop_reason = 'cap'
-                    if is_openai_compat:
+                    if is_openai_compat or (provider_type == 'ollama' and iteration > 0):
                         full_messages.append({'role': 'user', 'content': FINAL_ANSWER_NUDGE})
                     logger.info("[CHAT] final iteration — forcing an answer")
                 # Build payload for Ollama (OpenAI-compatible format)
@@ -11728,10 +11775,11 @@ Only return the JSON array, no other text."""
 
                     # No tool calls, extract text response
                     text = message.get('content', '')
-                    if not (text or '').strip():
+                    unusable = unusable_final_kind(text)
+                    if unusable:
                         empty_nudge_sent, iteration_budget = self._handle_empty_final(
                             empty_nudge_sent, iteration_budget, max_iterations,
-                            full_messages, provider_type, model)
+                            full_messages, provider_type, model, kind=unusable)
                         continue
                     return stats.result(text)
 
@@ -11807,10 +11855,11 @@ Only return the JSON array, no other text."""
 
                     # No tool calls — return text response
                     text = message.get('content', '')
-                    if not (text or '').strip():
+                    unusable = unusable_final_kind(text)
+                    if unusable:
                         empty_nudge_sent, iteration_budget = self._handle_empty_final(
                             empty_nudge_sent, iteration_budget, max_iterations,
-                            full_messages, provider_type, model)
+                            full_messages, provider_type, model, kind=unusable)
                         continue
                     return stats.result(text)
 
@@ -11909,10 +11958,11 @@ Only return the JSON array, no other text."""
 
                     # No tool calls — return text response
                     text = '\n'.join(text_parts)
-                    if not text.strip():
+                    unusable = unusable_final_kind(text)
+                    if unusable:
                         empty_nudge_sent, iteration_budget = self._handle_empty_final(
                             empty_nudge_sent, iteration_budget, max_iterations,
-                            full_messages, provider_type, model)
+                            full_messages, provider_type, model, kind=unusable)
                         continue
                     return stats.result(text)
 
