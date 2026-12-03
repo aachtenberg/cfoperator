@@ -34,6 +34,7 @@ Usage:
         [--url http://ubuntu-llm-01:11434] \
         [--models gemma4:26b,qwen3.6:27b,glm-4.7-flash:latest] \
         [--trials 10] [--scenarios all] [--prompt production] [--think low] \
+        [--num-ctx 40960] [--final-nudge] \
         [--output benchmarks/empty_response_sim_results.jsonl]
 """
 
@@ -54,6 +55,13 @@ LLM_TIMEOUT = 180
 NUDGE = ("You have gathered enough data. Do NOT call any more tools. "
          "Respond NOW with a short summary of what you found, followed by your "
          "final answer in exactly the format the instructions above require.")
+
+# agent.FINAL_ANSWER_NUDGE. Production sends it on the forced final turn only to
+# OpenAI-compatible providers; for Ollama it just withholds the tools and says
+# nothing. --final-nudge sends it on Ollama's final turn too, to measure whether
+# a model that answers that silent turn with another tool call (written as text)
+# would conclude if told to (CFOP-840).
+FINAL_NUDGE = "FINAL STEP — " + NUDGE
 
 MEMOIZABLE = frozenset({
     'k8s_get_pods', 'k8s_get_nodes', 'k8s_get_deployments', 'k8s_get_events',
@@ -476,7 +484,13 @@ def _import_agent():
             sys.path.insert(0, path)
 
 
-TOOL_MARKUP = re.compile(r'<tool_call|<function=|<arg_key>|"tool_calls"|<\|channel\|>', re.I)
+# Every family writes its tool call its own way when it is not offered tools:
+# <tool_call> (Qwen, Nemotron, Flint), <|channel|> (gpt-oss), and Muse Glimmer's
+# namespaced <x:function_calls><x:invoke name=...> (CFOP-840), which the first
+# pattern missed and so scored as a clean answer.
+TOOL_MARKUP = re.compile(
+    r'<tool_call|<function=|<arg_key>|"tool_calls"|<\|channel\|>'
+    r'|<[\w:]*function_calls>|<[\w:]*invoke\s+name=', re.I)
 
 
 def _cites(low, alt):
@@ -526,7 +540,8 @@ def extract_status(response_text):
     return 'monitoring'
 
 
-def nudge_retry(url, model, tools, messages, retries, offer_tools, think=None):
+def nudge_retry(url, model, tools, messages, retries, offer_tools, think=None,
+                num_ctx=None):
     """On an empty final answer, append an explicit nudge and re-ask.
 
     Returns (recovered_text or '', attempts_used, rounds_log). offer_tools
@@ -542,6 +557,8 @@ def nudge_retry(url, model, tools, messages, retries, offer_tools, think=None):
                    'temperature': 0.7}
         if think is not None:
             payload['think'] = think
+        if num_ctx:
+            payload['options'] = {'num_ctx': num_ctx}
         if offer_tools:
             payload['tools'] = tools
         resp = requests.post(f"{url}/api/chat", json=payload, timeout=LLM_TIMEOUT)
@@ -560,7 +577,8 @@ def nudge_retry(url, model, tools, messages, retries, offer_tools, think=None):
 
 
 def run_trial(url, model, tools, trial_idx, nudge_retries=0, nudge_with_tools=False,
-              scenario_name='loki-healthy', prompt='legacy', think=None):
+              scenario_name='loki-healthy', prompt='legacy', think=None,
+              num_ctx=None, final_nudge=False):
     scenario = SCENARIOS[scenario_name]
     if prompt == 'production':
         system_prompt = production_prompt(scenario['trigger'], scenario['alert_info'],
@@ -575,21 +593,27 @@ def run_trial(url, model, tools, trial_idx, nudge_retries=0, nudge_with_tools=Fa
     called = []
     cache = {}
     rounds = []
+    max_prompt_tokens = 0
     start = time.time()
     final_text = None
     hit_limit = False
 
     for iteration in range(MAX_ITERATIONS):
         is_final = (iteration == MAX_ITERATIONS - 1)
+        if is_final and final_nudge:
+            messages.append({'role': 'user', 'content': FINAL_NUDGE})
         payload = {'model': model, 'messages': messages, 'stream': False,
                    'temperature': 0.7}
         if think is not None:
             payload['think'] = think
+        if num_ctx:
+            payload['options'] = {'num_ctx': num_ctx}
         if not is_final:
             payload['tools'] = tools
         resp = requests.post(f"{url}/api/chat", json=payload, timeout=LLM_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
+        max_prompt_tokens = max(max_prompt_tokens, data.get('prompt_eval_count') or 0)
         message = data.get('message', {})
         tool_calls = message.get('tool_calls', [])
         content = message.get('content', '') or ''
@@ -640,6 +664,9 @@ def run_trial(url, model, tools, trial_idx, nudge_retries=0, nudge_with_tools=Fa
         'scenario': scenario_name,
         'prompt': prompt,
         'think': think,
+        'num_ctx': num_ctx,
+        'final_nudge': final_nudge,
+        'max_prompt_tokens': max_prompt_tokens,
         'trial': trial_idx,
         'tool_calls': tool_calls_count,
         'llm_rounds': len(rounds),
@@ -654,7 +681,7 @@ def run_trial(url, model, tools, trial_idx, nudge_retries=0, nudge_with_tools=Fa
 
     if result['empty_response'] and nudge_retries > 0:
         recovered, attempts, nudge_rounds = nudge_retry(
-            url, model, tools, messages, nudge_retries, nudge_with_tools, think)
+            url, model, tools, messages, nudge_retries, nudge_with_tools, think, num_ctx)
         result.update({
             'nudge_attempts': attempts,
             'nudge_rounds': nudge_rounds,
@@ -698,6 +725,12 @@ def main():
     ap.add_argument('--think', default=None,
                     help="send ollama 'think' (true/false or low/medium/high); unset = "
                          "omit it, as production does")
+    ap.add_argument('--final-nudge', action='store_true',
+                    help="say FINAL STEP on the tool-less last turn, as production does "
+                         "for hosted providers but not for ollama")
+    ap.add_argument('--num-ctx', type=int, default=None,
+                    help="send options.num_ctx; unset = the server's default window. "
+                         "Use it to hold a candidate on one card (CFOP-840)")
     args = ap.parse_args()
 
     with open(args.schemas) as f:
@@ -721,7 +754,8 @@ def main():
                                       nudge_retries=args.nudge_retries,
                                       nudge_with_tools=args.nudge_with_tools,
                                       scenario_name=scenario_name, prompt=args.prompt,
-                                      think=think)
+                                      think=think, num_ctx=args.num_ctx,
+                                      final_nudge=args.final_nudge)
                     except Exception as e:
                         r = {'model': model, 'scenario': scenario_name, 'trial': i + 1,
                              'error': f"{type(e).__name__}: {e}"}
