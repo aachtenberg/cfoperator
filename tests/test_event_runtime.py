@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import threading
 import time
 from types import SimpleNamespace
@@ -417,9 +418,62 @@ def test_ssh_host_stats_provider_executes_script_over_stdin(monkeypatch):
     observation = provider.collect(provider.discover_targets()[0]).to_dict()
 
     assert captured["cmd"][-1] == "sh"
+    assert "BatchMode=yes" in captured["cmd"]
     assert "disk_total_bytes=" in captured["input"]
     assert observation["stats"]["memory"]["used_percent"] == 75.0
     assert observation["stats"]["disk"]["root"]["used_percent"] == 50.0
+
+
+def _ssh_stats_target():
+    return HostTarget(name="edge-01", provider="ssh-host-stats", address="10.0.0.10", metadata={"user": "cfoperator"})
+
+
+def test_ssh_host_stats_provider_logs_why_ssh_failed(monkeypatch, caplog):
+    """A failed collect is counted as an error by the caller and by nothing
+    else. For a month the only trace of a missing key was that counter, and
+    nine investigations blamed nine other things (CFOP-854)."""
+
+    def fake_run(cmd, **kwargs):
+        return SimpleNamespace(
+            returncode=255,
+            stdout="",
+            stderr=(
+                "Warning: Identity file /root/.ssh/id_rsa not accessible: No such file or directory.\n"
+                "Warning: Permanently added '10.0.0.10' (ED25519) to the list of known hosts.\n"
+                "cfoperator@10.0.0.10: Permission denied (publickey,password).\n"
+            ),
+        )
+
+    monkeypatch.setattr("event_runtime.host_observability.subprocess.run", fake_run)
+
+    with caplog.at_level("WARNING", logger="event_runtime.host_observability"):
+        assert SSHHostStatsProvider([_ssh_stats_target()]).collect(_ssh_stats_target()) is None
+
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "edge-01" in logged and "exit 255" in logged
+    assert "Identity file /root/.ssh/id_rsa not accessible" in logged
+    assert "Permission denied (publickey,password)" in logged
+    assert "Permanently added" not in logged
+
+
+@pytest.mark.parametrize(
+    "raised, expected",
+    [
+        (subprocess.TimeoutExpired(cmd="ssh", timeout=15), "timed out"),
+        (FileNotFoundError("ssh"), "could not run ssh"),
+    ],
+)
+def test_ssh_host_stats_provider_logs_when_ssh_never_returned(monkeypatch, caplog, raised, expected):
+    def fake_run(cmd, **kwargs):
+        raise raised
+
+    monkeypatch.setattr("event_runtime.host_observability.subprocess.run", fake_run)
+
+    with caplog.at_level("WARNING", logger="event_runtime.host_observability"):
+        assert SSHHostStatsProvider([_ssh_stats_target()]).collect(_ssh_stats_target()) is None
+
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    assert "edge-01" in logged and expected in logged
 
 
 def test_prometheus_host_stats_provider_discovers_targets_and_collects_metrics():

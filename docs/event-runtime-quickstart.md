@@ -356,6 +356,14 @@ event_runtime:
         job_pattern: node-exporter|node_exporter
 ```
 
+`key_path` is read by the event runtime, so the key has to exist in **its**
+filesystem. Where the agent and the event runtime are separate pods sharing one
+config, a key staged only into the agent's pod leaves every `ssh` collection
+failing. A failed collection logs `SSH host stats for <host> ... failed: exit
+<code>: <ssh's last lines>` and counts in
+`cfoperator_event_runtime_host_observation_runs_total{result="error"}`; a
+provider with errors and no successes at all is a setup fault, not a host fault.
+
 ## Async Intake
 
 By default, if background workers are enabled, `POST /alert` queues the alert and returns immediately.
