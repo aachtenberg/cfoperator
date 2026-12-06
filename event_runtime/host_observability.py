@@ -195,6 +195,10 @@ class SSHHostStatsProvider(HostObservabilityProvider):
             "ssh",
             "-o",
             f"ConnectTimeout={self.connect_timeout}",
+            # No terminal here: without this a key that is missing or refused
+            # falls through to a password prompt nobody can answer.
+            "-o",
+            "BatchMode=yes",
         ]
         if not self.strict_host_key_checking:
             # Homelab default: favor reachability over trust-on-first-use prompts.
@@ -241,10 +245,32 @@ df -Pk / 2>/dev/null | awk 'NR==2 {print "disk_total_bytes=" $2 * 1024; print "d
                 timeout=self.command_timeout,
                 check=False,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
+            logger.warning(
+                "SSH host stats for %s (%s@%s) timed out after %ss",
+                target.name, user, address, self.command_timeout,
+            )
+            return None
+        except OSError as exc:
+            logger.warning("SSH host stats for %s (%s@%s) could not run ssh: %s", target.name, user, address, exc)
             return None
 
         if result.returncode != 0:
+            # The caller counts this as an error and nothing else records why.
+            # ssh's last line is the refusal ("Permission denied (publickey)"),
+            # and a warning above it is often the cause ("Identity file ... not
+            # accessible"), so keep the tail. "Permanently added" is printed on
+            # every connection while host keys are not checked.
+            stderr_lines = [
+                line.strip()
+                for line in (result.stderr or "").splitlines()
+                if line.strip() and "Permanently added" not in line
+            ]
+            logger.warning(
+                "SSH host stats for %s (%s@%s) failed: exit %s: %s",
+                target.name, user, address, result.returncode,
+                (" | ".join(stderr_lines[-3:]) or "no stderr")[:500],
+            )
             return None
 
         values: Dict[str, str] = {}
