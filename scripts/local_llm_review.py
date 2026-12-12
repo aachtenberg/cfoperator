@@ -268,20 +268,51 @@ def env(name, default=""):
     return os.environ.get(name) or default
 
 
-def github(method, path, token, body=None, accept="application/vnd.github+json"):
-    req = urllib.request.Request(
-        GITHUB_API + path,
-        method=method,
-        data=None if body is None else json.dumps(body).encode(),
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": accept,
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "cfoperator-local-llm-review",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read() or b"null")
+#: A connection GitHub drops while the comment is posted (HOMELAB-85: URLError
+#: errno 104 on PRs #341 and #344). Short on purpose: a timeout is not retried,
+#: so a hung call still costs its one 60s and the job can still post or fail
+#: inside the slack the workflow timeout leaves after the model calls.
+GITHUB_RETRY_DELAYS_SECONDS = (1, 2, 4)
+
+
+def _github_dropped(err):
+    """True when GitHub closed the socket before an HTTP status arrived.
+
+    A timeout and an HTTP error are not this: both already have their wait,
+    and retrying a 60s hang would outlast the job's room to post the comment.
+    """
+    reason = getattr(err, "reason", err)
+    dropped = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
+               http.client.IncompleteRead)
+    return isinstance(reason, dropped) or isinstance(err, dropped)
+
+
+def github(method, path, token, body=None, accept="application/vnd.github+json", *, sleep=time.sleep):
+    """One GitHub API call. A dropped connection is tried again a few times
+    with a short backoff. An HTTP error or a timeout is not retried."""
+    payload = None if body is None else json.dumps(body).encode()
+    for delay in (*GITHUB_RETRY_DELAYS_SECONDS, None):
+        req = urllib.request.Request(
+            GITHUB_API + path,
+            method=method,
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": accept,
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "cfoperator-local-llm-review",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read() or b"null")
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
+            if delay is None or not _github_dropped(err):
+                raise
+            print(f"GitHub {method} failed ({type(err).__name__}); retrying in {delay}s", file=sys.stderr)
+            sleep(delay)
 
 
 def paged(path, token):

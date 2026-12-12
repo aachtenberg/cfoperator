@@ -609,6 +609,76 @@ def test_retries_are_bounded(monkeypatch):
         review._open_with_retry(_request(), sleep=lambda s: None)
 
 
+class _EmptyResp:
+    def read(self):
+        return b'{"html_url": "https://example/c"}'
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_a_reset_github_connection_is_retried_with_a_short_backoff(monkeypatch):
+    """HOMELAB-85: the review was done and the job died posting it, URLError
+    errno 104. A few short tries should land the comment instead."""
+    attempts, slept = [], []
+
+    def urlopen(req, timeout):
+        attempts.append(req.get_method())
+        if len(attempts) < 3:
+            raise review.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+        return _EmptyResp()
+
+    monkeypatch.setattr(review.urllib.request, "urlopen", urlopen)
+    out = review.github("POST", "/repos/o/r/issues/1/comments", "t", {"body": "x"}, sleep=slept.append)
+    assert out["html_url"] == "https://example/c"
+    assert attempts == ["POST", "POST", "POST"]
+    assert slept == list(review.GITHUB_RETRY_DELAYS_SECONDS[:2])
+
+
+def test_a_github_connection_reset_is_not_retried_forever(monkeypatch):
+    attempts, slept = [], []
+
+    def urlopen(req, timeout):
+        attempts.append(1)
+        raise review.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+
+    monkeypatch.setattr(review.urllib.request, "urlopen", urlopen)
+    with pytest.raises(review.urllib.error.URLError):
+        review.github("GET", "/repos/o/r", "t", sleep=slept.append)
+    assert len(attempts) == len(review.GITHUB_RETRY_DELAYS_SECONDS) + 1
+    assert slept == list(review.GITHUB_RETRY_DELAYS_SECONDS)
+
+
+def test_a_github_timeout_is_not_retried(monkeypatch):
+    """Retrying a hung call would spend the minute the job keeps for posting."""
+    attempts = []
+
+    def urlopen(req, timeout):
+        attempts.append(1)
+        raise review.urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr(review.urllib.request, "urlopen", urlopen)
+    with pytest.raises(review.urllib.error.URLError):
+        review.github("GET", "/repos/o/r", "t", sleep=lambda s: None)
+    assert attempts == [1]
+
+
+def test_a_github_http_error_is_not_retried(monkeypatch):
+    attempts = []
+
+    def urlopen(req, timeout):
+        attempts.append(1)
+        raise review.urllib.error.HTTPError("u", 422, "no", email.message.Message(), io.BytesIO(b""))
+
+    monkeypatch.setattr(review.urllib.request, "urlopen", urlopen)
+    with pytest.raises(review.urllib.error.HTTPError):
+        review.github("POST", "/repos/o/r/issues/1/comments", "t", {"body": "x"}, sleep=lambda s: None)
+    assert attempts == [1]
+
+
 def test_a_non_429_http_error_is_not_retried(monkeypatch):
     attempts = []
 
