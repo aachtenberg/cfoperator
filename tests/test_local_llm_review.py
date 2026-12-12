@@ -632,10 +632,66 @@ def test_a_reset_github_connection_is_retried_with_a_short_backoff(monkeypatch):
         return _EmptyResp()
 
     monkeypatch.setattr(review.urllib.request, "urlopen", urlopen)
-    out = review.github("POST", "/repos/o/r/issues/1/comments", "t", {"body": "x"}, sleep=slept.append)
+    out = review.github("GET", "/repos/o/r/issues/1/comments", "t", sleep=slept.append)
     assert out["html_url"] == "https://example/c"
-    assert attempts == ["POST", "POST", "POST"]
+    assert attempts == ["GET", "GET", "GET"]
     assert slept == list(review.GITHUB_RETRY_DELAYS_SECONDS[:2])
+
+
+def test_a_dropped_post_is_not_retried_inside_github(monkeypatch):
+    """A reset after GitHub stored the comment must not POST a second copy.
+    github() leaves that to the caller, which looks first."""
+    attempts, slept = [], []
+
+    def urlopen(req, timeout):
+        attempts.append(1)
+        raise review.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+
+    monkeypatch.setattr(review.urllib.request, "urlopen", urlopen)
+    with pytest.raises(review.urllib.error.URLError):
+        review.github("POST", "/repos/o/r/issues/1/comments", "t", {"body": "x"}, sleep=slept.append)
+    assert attempts == [1] and slept == []
+
+
+def test_a_dropped_post_is_not_repeated_when_the_comment_landed(monkeypatch):
+    posts = []
+
+    def fake_github(method, path, token, body=None, accept=None):
+        if method == "POST":
+            posts.append(path)
+            raise review.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+        raise AssertionError(method)
+
+    def fake_paged(path, token):
+        if posts:
+            return [{"id": 9, "body": review.MARKER + "\nlanded",
+                     "html_url": "https://example/landed",
+                     "user": {"login": "github-actions[bot]"}}]
+        return []
+
+    monkeypatch.setattr(review, "github", fake_github)
+    monkeypatch.setattr(review, "paged", fake_paged)
+    action, url = review.upsert_comment("o/r", "5", "t", review.MARKER + "\nnew", sleep=lambda s: None)
+    assert posts == ["/repos/o/r/issues/5/comments"]
+    assert action == "created" and url == "https://example/landed"
+
+
+def test_a_dropped_post_is_retried_when_the_comment_never_landed(monkeypatch):
+    posts = []
+
+    def fake_github(method, path, token, body=None, accept=None):
+        if method != "POST":
+            raise AssertionError(method)
+        posts.append(1)
+        if len(posts) == 1:
+            raise review.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+        return {"html_url": "https://example/ok"}
+
+    monkeypatch.setattr(review, "github", fake_github)
+    monkeypatch.setattr(review, "paged", lambda *a: [])
+    action, url = review.upsert_comment("o/r", "5", "t", "body", sleep=lambda s: None)
+    assert len(posts) == 2
+    assert action == "created" and url == "https://example/ok"
 
 
 def test_a_github_connection_reset_is_not_retried_forever(monkeypatch):

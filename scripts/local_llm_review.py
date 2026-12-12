@@ -287,9 +287,18 @@ def _github_dropped(err):
     return isinstance(reason, dropped) or isinstance(err, dropped)
 
 
+#: GET and PATCH send the same request again. POST creates a comment, and a
+#: reset can arrive after GitHub has already stored it, so a blind retry
+#: would post a second copy (the review on cfoperator#389).
+_RETRYABLE_METHODS = {"GET", "HEAD", "PUT", "PATCH"}
+
+
 def github(method, path, token, body=None, accept="application/vnd.github+json", *, sleep=time.sleep):
-    """One GitHub API call. A dropped connection is tried again a few times
-    with a short backoff. An HTTP error or a timeout is not retried."""
+    """One GitHub API call. A dropped connection on a retryable method is
+    tried again a few times with a short backoff. POST is not retried here:
+    the caller looks to see whether it landed. An HTTP error or a timeout
+    is not retried."""
+    method = method.upper()
     payload = None if body is None else json.dumps(body).encode()
     for delay in (*GITHUB_RETRY_DELAYS_SECONDS, None):
         req = urllib.request.Request(
@@ -309,7 +318,7 @@ def github(method, path, token, body=None, accept="application/vnd.github+json",
         except urllib.error.HTTPError:
             raise
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
-            if delay is None or not _github_dropped(err):
+            if delay is None or method not in _RETRYABLE_METHODS or not _github_dropped(err):
                 raise
             print(f"GitHub {method} failed ({type(err).__name__}); retrying in {delay}s", file=sys.stderr)
             sleep(delay)
@@ -757,17 +766,45 @@ def code(name):
     return "`" + defang(str(name).replace("`", "'")) + "`"
 
 
-def upsert_comment(repo, number, token, body, bot_login=DEFAULT_BOT_LOGIN, marker=MARKER):
-    """Edit this reviewer's earlier comment if there is one, else create it.
+def _own_comment(repo, number, token, bot_login, marker):
+    """This reviewer's comment on the PR, or None.
+
     Only a comment the bot itself wrote counts: anyone can paste the marker
     into their own comment, and that must not get it overwritten. Two
     reviewers post under the same bot login; the marker tells them apart."""
     for c in paged(f"/repos/{repo}/issues/{number}/comments", token):
         if marker in (c.get("body") or "") and (c.get("user") or {}).get("login") == bot_login:
-            edited = github("PATCH", f"/repos/{repo}/issues/comments/{c['id']}", token, {"body": body})
-            return "updated", edited["html_url"]
-    c = github("POST", f"/repos/{repo}/issues/{number}/comments", token, {"body": body})
-    return "created", c["html_url"]
+            return c
+    return None
+
+
+def _create_comment(repo, number, token, body, bot_login, marker, sleep):
+    """POST the comment. If the connection drops, look before posting again:
+    GitHub may already have stored the first one."""
+    path = f"/repos/{repo}/issues/{number}/comments"
+    for delay in (*GITHUB_RETRY_DELAYS_SECONDS, None):
+        try:
+            return github("POST", path, token, {"body": body})
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
+            if delay is None or not _github_dropped(err):
+                raise
+            found = _own_comment(repo, number, token, bot_login, marker)
+            if found:
+                return found
+            print(f"GitHub POST failed ({type(err).__name__}); retrying in {delay}s", file=sys.stderr)
+            sleep(delay)
+
+
+def upsert_comment(repo, number, token, body, bot_login=DEFAULT_BOT_LOGIN, marker=MARKER, *, sleep=time.sleep):
+    """Edit this reviewer's earlier comment if there is one, else create it."""
+    existing = _own_comment(repo, number, token, bot_login, marker)
+    if existing:
+        edited = github("PATCH", f"/repos/{repo}/issues/comments/{existing['id']}", token, {"body": body})
+        return "updated", edited["html_url"]
+    created = _create_comment(repo, number, token, body, bot_login, marker, sleep)
+    return "created", created["html_url"]
 
 
 def main():
