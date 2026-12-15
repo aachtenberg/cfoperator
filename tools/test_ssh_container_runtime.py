@@ -24,7 +24,8 @@ CRICTL = json.dumps({"containers": [{
 }]})
 
 
-def _host(docker=(1, "", PASSWORD), which=(1, "", ""), crictl=(0, CRICTL, "")):
+def _host(docker=(1, "", PASSWORD), which=(1, "", ""), crictl=(0, CRICTL, ""),
+          which_crictl=(0, "/usr/local/bin/crictl\n", "")):
     """SSHTools over a fake host; returns it with the list of commands it ran."""
     ran = []
 
@@ -33,6 +34,8 @@ def _host(docker=(1, "", PASSWORD), which=(1, "", ""), crictl=(0, CRICTL, "")):
         ran.append(command)
         if command == "command -v docker":
             code, out, err = which
+        elif command == "command -v crictl":
+            code, out, err = which_crictl
         elif "crictl" in command:
             code, out, err = crictl
         elif "docker" in command:
@@ -119,3 +122,29 @@ def test_no_hint_unless_docker_is_known_to_be_absent(which):
     with ssh:
         out = tools.execute("box", "docker rm web")
     assert "hint" not in out
+
+
+def test_neither_runtime_installed_never_mentions_a_password():
+    tools, _, ssh = _host(crictl=(1, "", PASSWORD), which_crictl=(1, "", ""))
+    with ssh:
+        listed = tools.list_docker_containers("box")
+        ran = tools.execute("box", "crictl ps")
+    assert listed["error"] == ("No container runtime answered. Docker: not installed on box. "
+                               "crictl: not installed on box")
+    assert "crictl is not installed on box" in ran["hint"]
+
+
+@pytest.mark.parametrize("command", ["journalctl -u docker -n 50", "grep docker /var/log/auth.log"])
+def test_a_command_that_only_mentions_docker_gets_no_hint(command):
+    tools, ran, ssh = _host(docker=(0, PASSWORD, ""))
+    with ssh:
+        out = tools.execute("box", command)
+    assert "hint" not in out
+    assert ran == [command], "and costs no probe"
+
+
+def test_docker_later_in_the_command_still_gets_the_hint():
+    tools, _, ssh = _host()
+    with ssh:
+        out = tools.execute("box", "systemctl is-active docker; sudo -n docker ps -a")
+    assert "docker is not installed on box" in out["hint"]

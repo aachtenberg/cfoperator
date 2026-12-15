@@ -26,6 +26,9 @@ _SUDO_DOCKER = "sudo -n docker"
 # ps` falls through to asking for a password. Investigations read that as
 # missing sudo rights and filed sudoers fixes that could not have helped.
 _SUDO_WANTS_PASSWORD = "a password is required"
+# The program sudo was asked to run, so that `journalctl -u docker` and
+# `sudo -n crictl ps | grep docker` are not taken for docker calls.
+_SUDO_RUNTIME = re.compile(r"\bsudo(?:\s+-\S+)*\s+(?:\S*/)?(docker|crictl)\b")
 # ssh's own exit code for "never reached the host", as opposed to the remote
 # command's. Nothing can be concluded about the host's runtimes from it.
 _SSH_UNREACHABLE = 255
@@ -449,17 +452,19 @@ class SSHTools:
 
         # The text is matched rather than the exit code: `docker ps 2>&1 |
         # head` exits 0 with the refusal in stdout.
-        if (re.search(r'\bdocker\b', command)
-                and _SUDO_WANTS_PASSWORD in f"{out['stdout']}{out['stderr']}"
-                and self._docker_installed(host) is False):
-            out['hint'] = (f'Docker is not installed on {host}. sudo asks for a password because there is '
-                           'no docker binary for its rule to match; sudo rights are not missing. '
-                           'Use crictl ps for the containers on this host.')
+        if _SUDO_WANTS_PASSWORD in f"{out['stdout']}{out['stderr']}":
+            for program in dict.fromkeys(_SUDO_RUNTIME.findall(command)):
+                if self._installed(host, program) is False:
+                    other = 'crictl' if program == 'docker' else 'docker'
+                    out['hint'] = (f'{program} is not installed on {host}. sudo asks for a password because '
+                                   f'there is no {program} binary for its rule to match; sudo rights are not '
+                                   f'missing. Containers on this host, if any, are under {other}.')
+                    break
         return out
 
-    def _docker_installed(self, host: str) -> Optional[bool]:
-        """Whether the host has a docker binary; None when it did not say."""
-        result = self.execute(host, 'command -v docker')
+    def _installed(self, host: str, program: str) -> Optional[bool]:
+        """Whether the host has ``program`` on its PATH; None when it did not say."""
+        result = self.execute(host, f'command -v {_q(program)}')
         if result['success']:
             return True
         # POSIX `command -v` exits non-zero for an unknown name: 1 in bash,
@@ -487,8 +492,7 @@ class SSHTools:
         if docker.get('exit_code') in (None, _SSH_UNREACHABLE):
             return docker
 
-        installed = self._docker_installed(host)
-        if installed is False:
+        if self._installed(host, 'docker') is False:
             docker_note = f'not installed on {host}'
         else:
             detail = _remote_stderr(docker) or f"exit code {docker['exit_code']}"
@@ -503,6 +507,8 @@ class SSHTools:
                         'containers': [self._crictl_container(row) for row in rows]}
             except (ValueError, AttributeError, TypeError) as e:
                 crictl_error = f'unreadable output: {e}'
+        elif self._installed(host, 'crictl') is False:
+            crictl_error = f'not installed on {host}'
         return {
             'success': False,
             'host': host,
