@@ -21,6 +21,18 @@ logger = logging.getLogger("cfoperator.tools.ssh")
 # and it fails closed instead of prompting.
 _SUDO_DOCKER = "sudo -n docker"
 
+# CFOP-857: what sudo answers when the program is not on the host. A k3s node
+# without Docker has no file for the sudoers rule to match, so `sudo -n docker
+# ps` falls through to asking for a password. Investigations read that as
+# missing sudo rights and filed sudoers fixes that could not have helped.
+_SUDO_WANTS_PASSWORD = "a password is required"
+# The program sudo was asked to run, so that `journalctl -u docker` and
+# `sudo -n crictl ps | grep docker` are not taken for docker calls.
+_SUDO_RUNTIME = re.compile(r"\bsudo(?:\s+-\S+)*\s+(?:\S*/)?(docker|crictl)\b")
+# ssh's own exit code for "never reached the host", as opposed to the remote
+# command's. Nothing can be concluded about the host's runtimes from it.
+_SSH_UNREACHABLE = 255
+
 # CFOP-437: docker and crictl answer through a root-owned socket, so a bare
 # call as the forensics user fails before the subcommand is looked at
 # ("permission denied while trying to connect to the docker API"). The
@@ -70,6 +82,12 @@ def _q(value: Any) -> str:
     restart 'a; curl ...'``).
     """
     return shlex.quote(str(value))
+
+
+def _remote_stderr(result: Dict[str, Any]) -> str:
+    """A result's stderr without the known-hosts line our own ssh options add."""
+    lines = (result.get('stderr') or '').splitlines()
+    return '\n'.join(line for line in lines if not line.startswith('Warning: Permanently added')).strip()
 
 
 def _int(value: Any, default: int) -> int:
@@ -409,7 +427,7 @@ class SSHTools:
                 timeout=timeout
             )
 
-            return {
+            out = {
                 'success': result.returncode == 0,
                 'stdout': result.stdout,
                 'stderr': result.stderr,
@@ -431,6 +449,86 @@ class SSHTools:
                 'host': host,
                 'command': command
             }
+
+        # The text is matched rather than the exit code: `docker ps 2>&1 |
+        # head` exits 0 with the refusal in stdout.
+        if _SUDO_WANTS_PASSWORD in f"{out['stdout']}{out['stderr']}":
+            for program in dict.fromkeys(_SUDO_RUNTIME.findall(command)):
+                if self._installed(host, program) is False:
+                    other = 'crictl' if program == 'docker' else 'docker'
+                    out['hint'] = (f'{program} is not installed on {host}. sudo asks for a password because '
+                                   f'there is no {program} binary for its rule to match; sudo rights are not '
+                                   f'missing. Containers on this host, if any, are under {other}.')
+                    break
+        return out
+
+    def _installed(self, host: str, program: str) -> Optional[bool]:
+        """Whether the host has ``program`` on its PATH; None when it did not say."""
+        result = self.execute(host, f'command -v {_q(program)}')
+        if result['success']:
+            return True
+        # POSIX `command -v` exits non-zero for an unknown name: 1 in bash,
+        # 127 in dash. Anything else is ssh or the shell failing.
+        return False if result.get('exit_code') in (1, 127) else None
+
+    def _list_containers(self, host: str, include_stopped: bool) -> Dict[str, Any]:
+        """Containers on a host from whichever runtime answers.
+
+        Docker is asked first, then crictl (CFOP-857). A crictl answer always
+        says why Docker gave none, so a Docker that is installed and broken is
+        not hidden behind the node's pods.
+        """
+        flag = ' -a' if include_stopped else ''
+        docker = self.execute(
+            host, f'{_SUDO_DOCKER} ps{flag} --format "{{{{.ID}}}}|{{{{.Names}}}}|{{{{.Status}}}}|{{{{.Image}}}}"')
+        if docker['success']:
+            containers = []
+            for line in docker['stdout'].strip().split('\n'):
+                parts = line.split('|')
+                if len(parts) == 4:
+                    containers.append(dict(zip(('id', 'name', 'status', 'image'), parts)))
+            return {'success': True, 'host': host, 'runtime': 'docker', 'containers': containers}
+
+        if docker.get('exit_code') in (None, _SSH_UNREACHABLE):
+            return docker
+
+        if self._installed(host, 'docker') is False:
+            docker_note = f'not installed on {host}'
+        else:
+            detail = _remote_stderr(docker) or f"exit code {docker['exit_code']}"
+            docker_note = f'docker ps failed: {detail}'
+
+        crictl = self.execute(host, f'sudo -n crictl ps{flag} -o json')
+        crictl_error = crictl.get('error') or _remote_stderr(crictl)
+        if crictl['success']:
+            try:
+                rows = json.loads(crictl['stdout']).get('containers') or []
+                return {'success': True, 'host': host, 'runtime': 'crictl', 'docker': docker_note,
+                        'containers': [self._crictl_container(row) for row in rows]}
+            except (ValueError, AttributeError, TypeError) as e:
+                crictl_error = f'unreadable output: {e}'
+        elif self._installed(host, 'crictl') is False:
+            crictl_error = f'not installed on {host}'
+        return {
+            'success': False,
+            'host': host,
+            'error': f'No container runtime answered. Docker: {docker_note}. '
+                     f'crictl: {crictl_error or "failed"}',
+        }
+
+    @staticmethod
+    def _crictl_container(row: Dict[str, Any]) -> Dict[str, Any]:
+        """One ``crictl ps -o json`` row in the shape the docker listing uses."""
+        labels = row.get('labels') or {}
+        image = row.get('image') or {}
+        return {
+            'id': str(row.get('id') or '')[:12],
+            'name': (row.get('metadata') or {}).get('name', ''),
+            'status': str(row.get('state') or '').replace('CONTAINER_', '').lower(),
+            'image': image.get('userSpecifiedImage') or image.get('image') or '',
+            'pod': labels.get('io.kubernetes.pod.name', ''),
+            'namespace': labels.get('io.kubernetes.pod.namespace', ''),
+        }
 
     def get_system_info(self, host: str) -> Dict[str, Any]:
         """Get basic system information from host."""
@@ -503,23 +601,12 @@ class SSHTools:
             }
 
     def list_services(self, host: str) -> Dict[str, Any]:
-        """List all running services on host — both Docker containers and systemd services."""
+        """List all running services on host — containers and systemd services."""
         services = []
 
-        # Docker containers
-        docker_result = self.execute(
-            host, _SUDO_DOCKER + ' ps --format "{{.Names}}|{{.Status}}|{{.Image}}" 2>/dev/null')
-        if docker_result['success']:
-            for line in docker_result['stdout'].strip().split('\n'):
-                if line:
-                    parts = line.split('|')
-                    if len(parts) == 3:
-                        services.append({
-                            'name': parts[0],
-                            'type': 'container',
-                            'status': parts[1],
-                            'image': parts[2]
-                        })
+        listing = self._list_containers(host, include_stopped=False)
+        for c in listing.get('containers', []):
+            services.append({**{k: v for k, v in c.items() if k != 'id'}, 'type': 'container'})
 
         # Systemd services (running only)
         systemd_result = self.execute(host, 'systemctl list-units --type=service --state=running --no-pager --no-legend')
@@ -536,37 +623,28 @@ class SSHTools:
                             'description': ' '.join(parts[4:]) if len(parts) > 4 else ''
                         })
 
-        return {
+        out = {
             'success': True,
             'host': host,
             'services': services,
-            'containers': sum(1 for s in services if s['type'] == 'container'),
             'systemd': sum(1 for s in services if s['type'] == 'systemd')
         }
+        if listing['success']:
+            out['containers'] = len(listing['containers'])
+            out['container_runtime'] = listing['runtime']
+            if 'docker' in listing:
+                out['docker'] = listing['docker']
+        else:
+            # No count: 0 would say the host runs no containers (CFOP-857).
+            out['containers_error'] = (listing.get('error') or listing.get('stderr') or '').strip() or 'listing failed'
+        return out
 
     def list_docker_containers(self, host: str) -> Dict[str, Any]:
-        """List Docker containers on host."""
-        result = self.execute(
-            host, _SUDO_DOCKER + ' ps -a --format "{{.ID}}|{{.Names}}|{{.Status}}|{{.Image}}"')
-        if result['success']:
-            containers = []
-            for line in result['stdout'].strip().split('\n'):
-                if line:
-                    parts = line.split('|')
-                    if len(parts) == 4:
-                        containers.append({
-                            'id': parts[0],
-                            'name': parts[1],
-                            'status': parts[2],
-                            'image': parts[3]
-                        })
-            return {
-                'success': True,
-                'host': host,
-                'containers': containers,
-                'count': len(containers)
-            }
-        return result
+        """List containers on host, stopped ones included (Docker, else crictl)."""
+        listing = self._list_containers(host, include_stopped=True)
+        if listing['success']:
+            listing['count'] = len(listing['containers'])
+        return listing
 
     def docker_inspect(self, host: str, container: str) -> Dict[str, Any]:
         """Get detailed info about Docker container on host."""
@@ -729,7 +807,7 @@ class SSHTools:
             },
             {
                 'name': 'ssh_list_services',
-                'description': 'List ALL running services on a host — both Docker containers AND systemd services (e.g., ollama). Use this instead of ssh_docker_list when you want a complete picture.',
+                'description': 'List ALL running services on a host — both containers (Docker, or crictl on a k3s node without Docker) AND systemd services (e.g., ollama). Use this instead of ssh_docker_list when you want a complete picture.',
                 'parameters': {
                     'type': 'object',
                     'properties': {
@@ -740,7 +818,7 @@ class SSHTools:
             },
             {
                 'name': 'ssh_docker_list',
-                'description': 'List Docker containers on remote host (containers only, use ssh_list_services for full picture)',
+                'description': 'List containers on remote host, stopped ones included: Docker, or crictl on a k3s node without Docker (containers only, use ssh_list_services for full picture)',
                 'parameters': {
                     'type': 'object',
                     'properties': {
