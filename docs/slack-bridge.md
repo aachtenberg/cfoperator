@@ -7,6 +7,10 @@ conversational history; messages starting with `investigate:` enqueue an
 asynchronous investigation instead of a chat. Outbound alert paging stays on
 event_runtime webhooks — the bridge owns conversations only.
 
+The websocket uses slack_sdk's aiohttp client on purpose. The default built-in
+client can end up reconnecting every 5 seconds for ever after one dropped
+connection, with the pod still Ready (CFOP-872).
+
 ## Slack app setup (one-time, ~15 min)
 
 1. https://api.slack.com/apps → **Create New App** → From scratch, pick the
