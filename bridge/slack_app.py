@@ -4,6 +4,15 @@ Socket Mode is an outbound websocket — the homelab exposes nothing. Events
 are acked immediately (Slack retries un-acked deliveries in ~3s, far shorter
 than an agent chat) and processed on worker threads; replies land on the
 message's thread.
+
+The websocket runs on slack_sdk's aiohttp client, not its default built-in one.
+The built-in client connects on one thread and reads on another, and after one
+abrupt disconnect its reading thread reports that same BrokenPipeError against
+every later connection, for ever: the pod stays Ready while the bridge is deaf
+(CFOP-872, three outages in five days). Pinning slack-sdk does not help: every
+version tried from 3.26 to 3.48 does it. Its ``websocket_client`` variant
+recovers from that but does not notice a connection that dies silently. The
+aiohttp one handles both.
 """
 
 import asyncio
@@ -32,7 +41,8 @@ class SlackBridge:
         # ONE persistent event loop for every runtime call. asyncio.run() per
         # turn would close its loop on return, stranding the shared httpx
         # client's pooled connections — turn 1 works, turn 2 dies with
-        # "Event loop is closed".
+        # "Event loop is closed". The Slack websocket lives on it too, so
+        # nothing may block this loop: a missed ping reads as a dead connection.
         self._loop = asyncio.new_event_loop()
         threading.Thread(target=self._loop.run_forever, daemon=True,
                          name="bridge-async-loop").start()
@@ -110,9 +120,9 @@ class SlackBridge:
         except Exception:
             pass  # cosmetic; already_reacted etc. are fine
 
-    def handle_socket_request(self, client, req):
+    async def handle_socket_request(self, client, req):
         from slack_sdk.socket_mode.response import SocketModeResponse
-        client.send_socket_mode_response(SocketModeResponse(envelope_id=req.envelope_id))
+        await client.send_socket_mode_response(SocketModeResponse(envelope_id=req.envelope_id))
         if req.type != "events_api":
             return
         if self._dedupe(req.payload.get("event_id")):
@@ -125,20 +135,25 @@ class SlackBridge:
             daemon=True, name=f"bridge-turn-{event.get('ts', '?')}",
         ).start()
 
+    async def _connect_socket(self):
+        # Built here rather than in run(): the client binds to the running loop.
+        from slack_sdk.socket_mode.aiohttp import SocketModeClient
+
+        if self._socket is None:
+            self._socket = SocketModeClient(app_token=self._settings.slack_app_token)
+        self._socket.socket_mode_request_listeners.append(self.handle_socket_request)
+        # connect() retries every failure for ever. Asking for the first URL
+        # here lets a bad app token crash the pod instead of hiding in its log.
+        self._socket.wss_uri = await self._socket.issue_new_wss_url()
+        await self._socket.connect()
+
     def run(self):
-        from slack_sdk.socket_mode import SocketModeClient
         from slack_sdk.web import WebClient
 
         if self._web is None:
             self._web = WebClient(token=self._settings.slack_bot_token)
         self._bot_user_id = self._web.auth_test()["user_id"]
-        if self._socket is None:
-            self._socket = SocketModeClient(
-                app_token=self._settings.slack_app_token,
-                web_client=self._web,
-            )
-        self._socket.socket_mode_request_listeners.append(self.handle_socket_request)
-        self._socket.connect()
+        self._run_async(self._connect_socket())
         logger.info("Slack bridge connected (bot user %s, runtime %s)",
                     self._bot_user_id, self._settings.runtime)
         threading.Event().wait()

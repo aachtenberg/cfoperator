@@ -37,6 +37,8 @@ cryptography>=42,<47
 pyyaml>=6.0
 python-dotenv>=1.0.0
 slack-sdk>=3.26.0
+# The Slack bridge's websocket (bridge/slack_app.py says why not the default, CFOP-872).
+aiohttp>=3.10,<4
 apscheduler>=3.10.4,<4
 
 # For embeddings (Ollama via OpenAI-compat API)
