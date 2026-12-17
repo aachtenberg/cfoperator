@@ -21,6 +21,8 @@ class BridgeSettings:
     mcp_url: str = "http://cfoperator-mcp.apps.svc.cluster.local:8090/mcp"
     mcp_token: str = ""
     max_tool_iterations: int = 15
+    # GET /readyz, for the pod's readiness probe
+    health_port: int = 8094
 
     @classmethod
     def from_env(cls, env=None):
@@ -59,4 +61,5 @@ class BridgeSettings:
             mcp_token=mcp_token,
             max_tool_iterations=int(
                 env.get("CFOP_BRIDGE_MAX_TOOL_ITERATIONS") or cls.max_tool_iterations),
+            health_port=int(env.get("CFOP_BRIDGE_HEALTH_PORT") or cls.health_port),
         )

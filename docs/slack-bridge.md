@@ -37,6 +37,7 @@ connection, with the pod still Ready (CFOP-872).
 | `CFOP_BRIDGE_MAX_HISTORY_TURNS` | `10` | thread history cap |
 | `CFOP_BRIDGE_ESCALATION_MODEL` | `claude-opus-5` | model for the `claude:` per-message prefix (local runtime) |
 | `CFOP_BRIDGE_LOG_LEVEL` | `INFO` | logs go to stderr |
+| `CFOP_BRIDGE_HEALTH_PORT` | `8094` | port for `/readyz`, see [Readiness](#readiness) |
 
 ### anthropic runtime (phase 3)
 
@@ -94,6 +95,29 @@ containers:
 ```
 
 No Service needed — Socket Mode is outbound-only.
+
+### Readiness
+
+`GET /readyz` answers 200 when the same Slack session has been up for at least
+27 seconds and still answers pings. Otherwise it answers 503 with the reason.
+It asks for a session that lasts because a bridge that connects and drops every
+few seconds is connected at any given moment and still hears nothing (CFOP-872).
+
+```yaml
+readinessProbe:
+  httpGet: { path: /readyz, port: 8094 }
+  periodSeconds: 30
+  timeoutSeconds: 5
+  failureThreshold: 6   # about 3 minutes; an ordinary reconnect costs one check
+```
+
+**A pod that is Running but not Ready has lost Slack.** Nothing routes to the
+bridge, so that changes nothing by itself; it is there for the alert. To see
+why: `kubectl -n apps describe pod <pod>` shows the last reason, and the log
+shows what the Slack client is doing.
+
+Do not make it a liveness probe. The bridge needs Slack to start, so restarting
+it whenever the internet is down would put it in a crash loop.
 
 ## Usage
 
