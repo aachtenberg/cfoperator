@@ -21,6 +21,8 @@ import re
 import threading
 from collections import OrderedDict
 
+from bridge.health import SlackReadiness, serve_readyz
+
 logger = logging.getLogger(__name__)
 
 SLACK_MAX_CHUNK = 3900  # Slack hard limit is 4000 chars per message
@@ -34,6 +36,7 @@ class SlackBridge:
         # Injectable for tests; real clients built lazily in run().
         self._web = web_client
         self._socket = socket_client
+        self._health = None
         self._bot_user_id = None
         self._seen_events = OrderedDict()  # event_id -> None, LRU
         self._known_threads = set()
@@ -146,6 +149,10 @@ class SlackBridge:
         # here lets a bad app token crash the pod instead of hiding in its log.
         self._socket.wss_uri = await self._socket.issue_new_wss_url()
         await self._socket.connect()
+        # After connect(), which waits for Slack: until then nothing listens, and
+        # a refused probe is the right answer.
+        self._health = await serve_readyz(
+            SlackReadiness(self._socket), self._settings.health_port)
 
     def run(self):
         from slack_sdk.web import WebClient
