@@ -110,16 +110,7 @@ shared header, not to assert today's markup. Mutation-check a new guard once
 - Include a section for any deviation from what the issues asked for, with the
   reasoning. Reviewers should never have to discover a narrowed scope by reading
   the diff.
-- Three reviewers run on their own; none has to be asked for:
-  - **The LLM review** (`llm-review`, CFOP-400/404), a PR comment edited in
-    place on every push. Reflection AI's Beam serves it on a hosted runner,
-    and Claude Haiku 5.5 through OpenRouter takes over in the same run when
-    Beam cannot answer (its beta allowance is small and daily); the footer
-    says which model served. Both go through
-    `scripts/local_llm_review.py`'s propose/ground/verify pipeline, so a
-    finding has survived a second look before it is posted. It skips drafts.
-    It sees only the diff and the PR description, nothing else in the
-    repository (CFOP-629).
+- Two reviewers run on their own; neither has to be asked for:
   - **Cursor Bugbot**, a check on the first push only; later pushes do not
     re-run it. Findings arrive as inline comments from `cursor[bot]`. A
     clean run gets an APPROVED review from the Cursor Approval Agent saying
@@ -132,17 +123,21 @@ shared header, not to assert today's markup. Mutation-check a new guard once
     the one reviewer that reads past the diff: on #374 it grepped the pages
     and found that the new shared stylesheet's `display` rules had stopped
     the `hidden` attribute working in `nav.js` and `admin.html`, which the
-    LLM review had passed. It runs when a PR is opened, reopened or marked
-    ready, **not on a push**, so a fix is not re-reviewed on its own: the
-    repo owner comments `/review` to run it again (`/review full` for the
-    whole PR rather than what changed). It skips drafts and fork PRs.
+    diff-only LLM review of the time had passed. It runs when a PR is
+    opened, reopened or marked ready, **not on a push**, so a fix is not
+    re-reviewed on its own: the repo owner comments `/review` to run it
+    again (`/review full` for the whole PR rather than what changed). It
+    skips drafts and fork PRs.
 
-  Gone, so do not wait for them: the local gemma4 review (CFOP-402: it
-  proposed nothing on 46 of 48 PRs and, measured on a real diff, caught a
-  planted shell injection but not the off-by-one beside it, which Beam
-  caught), and the automatic Claude review, because it reviewed every push
-  and a PR with five review rounds paid for five (#322);
-  `tests/test_workflows.py` keeps it off push events.
+  Gone, so do not wait for them: the LLM review (`llm-review`,
+  CFOP-400/404, the one reviewer that ran on every push; retired in
+  CFOP-878, because Reflection ended Beam's free beta on 2026-12-01 and
+  from then on every review it posted came from its Haiku fallback), the
+  local gemma4 review (CFOP-402: it proposed nothing on 46 of 48 PRs and,
+  measured on a real diff, caught a planted shell injection but not the
+  off-by-one beside it, which Beam caught), and the automatic Claude
+  review, because it reviewed every push and a PR with five review rounds
+  paid for five (#322); `tests/test_workflows.py` keeps it off push events.
   CodeRabbit is gone too: the app was removed, and `@coderabbit review`
   now reaches nobody.
   For a second opinion on a PR that deserves one, comment `@claude review`
@@ -152,15 +147,23 @@ shared header, not to assert today's markup. Mutation-check a new guard once
 - Drive CI to green. A failure on your own PR ends with either a pushed fix or
   a reply explaining the blocker.
 - **Do not merge until the review comment is in and triaged.** It is a
-  `github-actions[bot]` comment headed "LLM review", with findings as
-  `path:line` bullets, or "No significant issues found".
-  Read the comment, not the check: the job is green whenever it managed to
-  post, including a review that found things (CFOP-133's review sat unfixed
-  until someone asked). A comment saying "No review for <sha>" means that
-  run failed; look at its log before merging past it. A push replaces the
-  comment, so after a fix wait for it to come back for the new head.
-  The agent review's and Bugbot's findings are triaged the same way; the
-  agent review's comment names the head it read in its footer.
+  `github-actions[bot]` comment headed "Agent review", with up to five
+  findings, worst first, or "No issues found"; its footer names the commit
+  it read.
+  Read the comment, not the status: `agent-review` on the head commit is
+  green whenever a review was posted, including one that found things
+  (CFOP-133's review sat unfixed until someone asked). A comment headed "No
+  review" or "Agent review failed", with a red status, means that run
+  failed; look at its log before merging past it.
+  **Nothing reviews a push any more.** After a fix the new head has no
+  `agent-review` status and the comment is still about the old commit.
+  When the fixes are in, comment `/review` once (not after every push:
+  each run is paid for) and wait for the status on the new head. That run
+  checks the earlier high and medium findings and reads only the commits
+  added since. A review that starts "Nothing blocking" or says "No issues
+  found" is the last round: fixing what is left of it does not need
+  another.
+  Bugbot's findings are triaged the same way.
   Then:
   - real finding → smallest fix, reply on the PR, wait for CI
   - nit you agree with → fix it; "non-blocking" is not skip

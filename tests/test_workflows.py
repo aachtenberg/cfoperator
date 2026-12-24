@@ -25,11 +25,14 @@ Two rules, each learned the hard way or nearly so:
    the PR's head; and a token that can at most comment. Drop any one piece
    and the exemption no longer holds, so the test checks every piece. It was
    cut for CFOP-236's local-LLM review, which had to run where Ollama is;
-   that job is gone (CFOP-402: gemma4 found blatant defects only), and the
-   shape now guards the LLM review (CFOP-400, CFOP-404), where what it protects is the
-   API key a swapped-in script would otherwise run with. No PR-reachable job
-   is self-hosted any more; ``fence_violations`` is exercised through the
-   LLM-review workflow so the fence does not go vacuous.
+   that job is gone (CFOP-402: gemma4 found blatant defects only). The LLM
+   review used the shape after it (CFOP-400, CFOP-404), where what it
+   protected was the API key a swapped-in script would otherwise run with,
+   and that is gone too (CFOP-878: its model's free beta ended). No
+   PR-reachable job is self-hosted and no live workflow is fenced now, so
+   ``fence_violations`` is exercised through ``FENCED_REVIEW``, the shape
+   kept as a fixture, so the fence does not go vacuous. The next fenced job
+   should take the fixture's place.
 """
 from repo_paths import REPO_ROOT
 import re
@@ -204,20 +207,52 @@ def test_no_pull_request_job_targets_a_self_hosted_runner(wf):
             + "; ".join(problems))
 
 
-LLM_REVIEW = REPO_ROOT / ".github" / "workflows" / "llm-review.yml"
+#: The fenced shape, as the last workflow to use it had it: llm-review.yml
+#: (CFOP-400), retired in CFOP-878. Kept here because no live workflow is
+#: fenced any more and the fence must still be shown to pass something and
+#: to catch each way of breaking it. On a self-hosted runner, which is the
+#: case the fence exists for. A fixture, not a workflow: it is not under
+#: .github/workflows and nothing runs it.
+FENCED_REVIEW = """\
+on:
+  pull_request_target:
+    types: [opened, synchronize, ready_for_review, reopened]
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux]
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout the reviewer (base branch only)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/review.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Review
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 scripts/review.py
+"""
 
 
 def _review_job():
-    doc = yaml.safe_load(read(LLM_REVIEW))
-    return doc, doc["jobs"]["llm-review"]
+    doc = yaml.safe_load(FENCED_REVIEW)
+    return doc, doc["jobs"]["review"]
 
 
-def test_the_llm_review_is_the_fenced_shape():
-    """Not vacuous: the fence is exercised by a real pull_request_target
-    workflow that passes it. Hosted, so the runner is not what it protects
-    here; the key is (see the workflow's comment)."""
+def test_the_fenced_shape_passes_the_fence():
+    """Not vacuous: with every piece present, the fence passes a
+    pull_request_target job on a self-hosted runner. The mutations below
+    take the pieces away one at a time."""
     doc, job = _review_job()
     assert triggers(doc) == {"pull_request_target"}
+    assert "self-hosted" in str(job["runs-on"]).lower()
     assert fence_violations(doc, job) == []
 
 
