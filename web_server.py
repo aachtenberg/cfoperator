@@ -2355,8 +2355,20 @@ class WebServer:
 
         @self.app.route('/api/investigations')
         def list_investigations_api():
-            """List recent investigations (summary rows). (was feat/investigations-read-api)"""
+            """List recent investigations (summary rows). (was feat/investigations-read-api)
+
+            ``?waiting=1`` asks a different question (CFOP-879): the rows
+            waiting on a human, whatever their age, newest first. ``limit``
+            then caps the rows returned (absent: all of them) and ``total`` is
+            how many wait in all, which is the number beside "Inbox". The rail
+            and the Inbox used to work this out in the browser from the 80
+            newest rows, so a row older than that was never counted.
+            """
             try:
+                if (request.args.get('waiting') or '').strip().lower() in ('1', 'true', 'yes'):
+                    rows, total = self.operator.kb.get_waiting_investigations(
+                        limit=request.args.get('limit', type=int))
+                    return jsonify({'investigations': rows, 'count': len(rows), 'total': total})
                 limit = request.args.get('limit', 50, type=int)
                 rows = self.operator.kb.get_recent_investigations(limit=limit)
                 return jsonify({'investigations': rows, 'count': len(rows)})

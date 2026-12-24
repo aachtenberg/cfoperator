@@ -981,23 +981,136 @@ def _linked_remediation_statuses(session, investigations) -> Dict[int, str]:
     Two queries for the page, not one per row. An investigation with no row
     is simply absent.
     """
-    named = {inv.id: _investigation_remediation_id(inv.findings) for inv in investigations}
+    return _remediation_statuses(
+        session, {inv.id: _investigation_remediation_id(inv.findings) for inv in investigations})
+
+
+# How many ids one IN (...) carries. The waiting query below asks about every
+# undecided needs_action row there has ever been, and that set only grows; a
+# single statement has a ceiling on bound parameters, so it is asked in parts.
+_IN_CHUNK = 1000
+
+
+def _chunks(ids):
+    ids, size = list(ids), _IN_CHUNK
+    for start in range(0, len(ids), size):
+        yield ids[start:start + size]
+
+
+def _remediation_statuses(session, named: Dict[int, Optional[int]]) -> Dict[int, str]:
+    """The link itself: ``named`` is investigation id -> the remediation id its
+    findings name (or None). Apart from the callers so the waiting query can
+    hand over ids it read without loading a findings document each."""
     if not named:
         return {}
     out: Dict[int, str] = {}
-    rows = (session.query(RemediationQueue.investigation_id, RemediationQueue.status)
-            .filter(RemediationQueue.investigation_id.in_(list(named)))
-            .order_by(RemediationQueue.created_at.desc(), RemediationQueue.id.desc()).all())
-    for inv_id, status in rows:
-        out.setdefault(inv_id, status)  # newest first, so first seen wins
+    for part in _chunks(named):
+        rows = (session.query(RemediationQueue.investigation_id, RemediationQueue.status)
+                .filter(RemediationQueue.investigation_id.in_(part))
+                .order_by(RemediationQueue.created_at.desc(), RemediationQueue.id.desc()).all())
+        for inv_id, status in rows:
+            out.setdefault(inv_id, status)  # newest first, so first seen wins
     wanted = {rid for inv_id, rid in named.items() if rid is not None and inv_id not in out}
-    if wanted:
-        by_id = dict(session.query(RemediationQueue.id, RemediationQueue.status)
-                     .filter(RemediationQueue.id.in_(list(wanted))).all())
-        for inv_id, rid in named.items():
-            if inv_id not in out and rid in by_id:
-                out[inv_id] = by_id[rid]
+    by_id: Dict[int, str] = {}
+    for part in _chunks(wanted):
+        by_id.update(session.query(RemediationQueue.id, RemediationQueue.status)
+                     .filter(RemediationQueue.id.in_(part)).all())
+    for inv_id, rid in named.items():
+        if inv_id not in out and rid in by_id:
+            out[inv_id] = by_id[rid]
     return out
+
+
+# ---- what "waiting on a human" means (CFOP-709, CFOP-879) ----------------
+# An investigation the agent ended on needs_action, that no operator has put a
+# verdict on, and whose recommendation nobody has decided: a remediation that
+# was resolved or rejected IS that decision, and a filed one is in the tracker.
+#
+# One rule, and it is here. It used to be CFOP.needsAction in nav.js, applied
+# to the 80 newest investigations the browser had fetched, and a rule in the
+# browser can only judge the rows the browser holds: on 2026-12-24 the Inbox
+# said 0 while 132 investigations, back to August, had left that window
+# undecided. The server can ask the question of every row.
+#
+# triage_action is empty on almost every investigation, by default. An empty
+# one is not "untriaged" in any sense that asks for work; that reading is how
+# a chat agent came to report a backlog of thousands the same day.
+SETTLED_REMEDIATION_STATUSES = frozenset({'resolved', 'rejected', 'filed'})
+
+
+def investigation_is_waiting(outcome, triage_action, remediation_status) -> bool:
+    return (outcome == 'needs_action' and not triage_action
+            and remediation_status not in SETTLED_REMEDIATION_STATUSES)
+
+
+def _waiting_investigations(session, limit: Optional[int] = None) -> Tuple[List[Dict[str, Any]], int]:
+    """Every investigation waiting on a human, newest first, and how many.
+
+    ``limit`` caps the rows handed back; the count is always of all of them,
+    because the number beside "Inbox" must not depend on how many rows the
+    page chose to draw. No window on age: a row waits until it is decided.
+
+    The candidates (needs_action, no verdict) are every such row there has
+    been, most of them long settled by their remediation, so they are read as
+    an id and the one findings key the link needs. A findings document runs
+    to tens of kilobytes and the rail asks this once a minute; the full rows
+    are loaded only for the ones returned.
+    """
+    candidates = (session.query(Investigation.id, Investigation.findings['remediation_id'])
+                  .filter(Investigation.outcome == 'needs_action',
+                          or_(Investigation.triage_action.is_(None), Investigation.triage_action == ''))
+                  .order_by(Investigation.started_at.desc(), Investigation.id.desc()).all())
+    named = {inv_id: _investigation_remediation_id({'remediation_id': rid}) for inv_id, rid in candidates}
+    status = _remediation_statuses(session, named)
+    waiting = [inv_id for inv_id, _ in candidates
+               if investigation_is_waiting('needs_action', None, status.get(inv_id))]
+    page = waiting if limit is None else waiting[:max(0, limit)]
+    by_id: Dict[int, Any] = {}
+    for part in _chunks(page):
+        by_id.update((inv.id, inv) for inv in
+                     session.query(Investigation).filter(Investigation.id.in_(part)))
+    rows = [_investigation_list_row(by_id[i], status.get(i)) for i in page if i in by_id]
+    return rows, len(waiting)
+
+
+def _investigation_list_row(inv, remediation_status: Optional[str]) -> Dict[str, Any]:
+    """One row of the investigations list, for the recent list and the waiting
+    one alike. No findings: the drill-in carries those."""
+    return {
+        "id": inv.id,
+        "started_at": inv.started_at.isoformat(),
+        "completed_at": inv.completed_at.isoformat() if inv.completed_at else None,
+        "trigger": inv.trigger,
+        "outcome": inv.outcome,
+        # The operator's verdict, distinct from the agent's
+        # `outcome`. The list needs it so a row resolved by a human
+        # stops sitting in the needs_action pile looking unhandled
+        # (CFOP-65). The drill-in already returned it, which is what
+        # made the omission easy to miss.
+        "triage_action": inv.triage_action,
+        "duration_seconds": inv.duration_seconds,
+        "tool_calls_count": inv.tool_calls_count,
+        # Where the recommendation went (CFOP-46): a queue row id,
+        # and/or the inline proposer's PR — so the console list can
+        # say "none" only when neither exists.
+        "remediation_id": _investigation_remediation_id(inv.findings),
+        "remediation_pr_url": _investigation_remediation_pr_url(inv.findings),
+        # What became of that row (CFOP-709): a needs_action whose
+        # remediation is resolved, rejected or filed has had its
+        # decision made and is not waiting on anyone. None when
+        # there is no row.
+        "remediation_status": remediation_status,
+        # Is this row waiting on a human (CFOP-879). Said outright so
+        # that nobody has to work it out from the three fields above,
+        # least of all from an empty triage_action, which nearly every
+        # row has.
+        "waiting": investigation_is_waiting(inv.outcome, inv.triage_action, remediation_status),
+        # Which LLM wrote the report. The list used to drop
+        # findings entirely, so the only place the model appeared
+        # was a suffix inside the drawer — and only after opening
+        # the row. Same string Slack prints as "Investigated by".
+        "provider": _investigation_provider(inv.findings),
+    }
 
 
 def _investigation_remediation_pr_url(findings) -> Optional[str]:
@@ -3343,39 +3456,15 @@ class KnowledgeBase:
         with self.session_scope() as session:
             investigations = session.query(Investigation).order_by(Investigation.started_at.desc()).limit(limit).all()
             remediation_status = _linked_remediation_statuses(session, investigations)
-            return [
-                {
-                    "id": inv.id,
-                    "started_at": inv.started_at.isoformat(),
-                    "completed_at": inv.completed_at.isoformat() if inv.completed_at else None,
-                    "trigger": inv.trigger,
-                    "outcome": inv.outcome,
-                    # The operator's verdict, distinct from the agent's
-                    # `outcome`. The list needs it so a row resolved by a human
-                    # stops sitting in the needs_action pile looking unhandled
-                    # (CFOP-65). The drill-in already returned it, which is what
-                    # made the omission easy to miss.
-                    "triage_action": inv.triage_action,
-                    "duration_seconds": inv.duration_seconds,
-                    "tool_calls_count": inv.tool_calls_count,
-                    # Where the recommendation went (CFOP-46): a queue row id,
-                    # and/or the inline proposer's PR — so the console list can
-                    # say "none" only when neither exists.
-                    "remediation_id": _investigation_remediation_id(inv.findings),
-                    "remediation_pr_url": _investigation_remediation_pr_url(inv.findings),
-                    # What became of that row (CFOP-709): a needs_action whose
-                    # remediation is resolved, rejected or filed has had its
-                    # decision made and is not waiting on anyone. None when
-                    # there is no row.
-                    "remediation_status": remediation_status.get(inv.id),
-                    # Which LLM wrote the report. The list used to drop
-                    # findings entirely, so the only place the model appeared
-                    # was a suffix inside the drawer — and only after opening
-                    # the row. Same string Slack prints as "Investigated by".
-                    "provider": _investigation_provider(inv.findings),
-                }
-                for inv in investigations
-            ]
+            return [_investigation_list_row(inv, remediation_status.get(inv.id))
+                    for inv in investigations]
+
+    def get_waiting_investigations(self, limit: Optional[int] = None) -> Tuple[List[Dict[str, Any]], int]:
+        """The investigations waiting on a human, newest first, and how many
+        there are in all (CFOP-879). Whatever their age: see
+        _waiting_investigations."""
+        with self.session_scope() as session:
+            return _waiting_investigations(session, limit)
 
     # ============================= Hybrid Search (Vector + FTS) =============
 

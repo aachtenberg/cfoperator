@@ -136,8 +136,9 @@ CFOperator agent (Docker container)
 │                            call without TIMESCALE_PASSWORD)
 │
 └── Console (:8083; seven pages inside one shared rail, dark theme)
-    ├── Inbox: what is waiting on a human (untriaged needs-action
-    │   investigations, rows filed to the tracker, the latest sweep)
+    ├── Inbox: what is waiting on a human (needs-action investigations
+    │   nobody has decided, of any age; rows filed to the tracker; the
+    │   latest sweep)
     ├── Chat: HTTP polling of /api/chat, /api/qa and /api/health (Waitress is
     │   WSGI, so there is no WebSocket; the /ws route was removed in CFOP-91),
     │   collapsible sidebar (skills, chat history), sweep findings with

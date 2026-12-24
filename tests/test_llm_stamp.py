@@ -34,6 +34,8 @@ def test_investigation_provider_is_absent_when_no_model_ran():
 
 def test_the_list_payload_carries_the_provider():
     src = (ROOT / "agent" / "knowledge_base.py").read_text(encoding="utf-8")
+    # One row builder for the recent list and the waiting one (CFOP-879).
     start = src.index("def get_recent_investigations")
-    body = src[start:start + 2500]
-    assert '"provider": _investigation_provider(inv.findings)' in body
+    assert "_investigation_list_row(inv, " in src[start:start + 800]
+    start = src.index("def _investigation_list_row")
+    assert '"provider": _investigation_provider(inv.findings)' in src[start:start + 3000]

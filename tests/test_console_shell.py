@@ -233,14 +233,9 @@ const answers={
   '/api/health':{version:'main-abc1234',uptime_seconds:3600},
   '/api/settings/provider':{backend:'openrouter',model:'m'},
   '/api/sweep-reports?limit=1':{reports:[{id:2394,swept_at:'2026-11-12T19:52:00Z'}]},
-  '/api/investigations?limit=80':{investigations:[
-    {id:1,outcome:'needs_action'},{id:2,outcome:'needs_action',triage_action:'ack'},
-    {id:3,outcome:'resolved'},{id:4,outcome:'needs_action',triage_action:null},
-    {id:5,outcome:'needs_action',remediation_status:'resolved'},
-    {id:6,outcome:'needs_action',remediation_status:'rejected'},
-    {id:7,outcome:'needs_action',remediation_status:'filed'},
-    {id:8,outcome:'needs_action',remediation_status:'needs-human'},
-    {id:9,outcome:'needs_action',remediation_status:null}]}
+  // The server's answer to "what is waiting" (CFOP-879): no rows asked for,
+  // and a total that is larger than any window the rail ever fetched.
+  '/api/investigations?waiting=1&limit=0':{investigations:[],count:0,total:132}
 };
 const box={console,window:{location:{pathname,href:''}},
   document:{readyState:'complete',hidden:false,head:{appendChild(){}},
@@ -259,25 +254,19 @@ const tick=()=>new Promise(r=>setImmediate(r));
   const status=byId['cfop-status'].innerHTML, n=byId['cfop-inbox-count'];
   const count0=n.textContent, hidden0=n.hidden;
   // A page that just triaged a row asks the rail to read again.
-  const before=asked.filter(u=>u==='/api/investigations?limit=80').length;
-  answers['/api/investigations?limit=80']={investigations:[{id:4,outcome:'needs_action'}]};
+  const WAITING='/api/investigations?waiting=1&limit=0';
+  const before=asked.filter(u=>u===WAITING).length;
+  answers[WAITING]={investigations:[],count:0,total:1};
   box.window.CFOP.refreshStatus();
   for(let i=0;i<6;i++) await tick();
-  const refetched=asked.filter(u=>u==='/api/investigations?limit=80').length-before;
-  answers['/api/investigations?limit=80']={investigations:[
-    {id:1,outcome:'needs_action'},{id:2,outcome:'needs_action',triage_action:'ack'},
-    {id:3,outcome:'resolved'},{id:4,outcome:'needs_action',triage_action:null},
-    {id:5,outcome:'needs_action',remediation_status:'resolved'},
-    {id:6,outcome:'needs_action',remediation_status:'rejected'},
-    {id:7,outcome:'needs_action',remediation_status:'filed'},
-    {id:8,outcome:'needs_action',remediation_status:'needs-human'},
-    {id:9,outcome:'needs_action',remediation_status:null}]};
+  const refetched=asked.filter(u=>u===WAITING).length-before;
   console.log(JSON.stringify({
     refetched, countAfterRefresh: n.textContent,
     asks: appended.length, askHref: appended[0]?appended[0].href:null,
     askName: appended[0]?appended[0].attrs['aria-label']:null,
     count: count0, countHidden: hidden0,
-    needs: box.window.CFOP.needsAction(answers['/api/investigations?limit=80'].investigations).map(r=>r.id),
+    listsFetched: asked.filter(u=>/^\/api\/investigations\?limit=/.test(u)).length,
+    decidesHere: typeof box.window.CFOP.needsAction,
     connected: status.indexOf('Connected')>=0 && status.indexOf('Disconnected')<0,
     disconnected: status.indexOf('Disconnected')>=0,
     build: status.indexOf('main-abc1234')>=0, provider: status.indexOf('openrouter')>=0,
@@ -308,20 +297,21 @@ def test_the_rail_renders_two_groups_and_the_brand(tmp_path):
     assert r["brandLinksInbox"]
 
 
-def test_the_inbox_count_is_undecided_needs_action(tmp_path):
-    """The rail's number and the Inbox queue are one rule: an investigation the
-    agent ended on needs_action, that nobody has triaged, and whose remediation
-    nobody has decided. A triaged one is no longer waiting on anyone and must
-    not keep the count up.
+def test_the_inbox_count_is_the_server_s_total(tmp_path):
+    """The number beside "Inbox" is how many investigations are waiting on a
+    human, and the server says how many (CFOP-879). The rule itself -- ended
+    on needs_action, no operator verdict, remediation not already resolved,
+    rejected or filed (CFOP-709) -- is investigation_is_waiting in
+    agent/knowledge_base.py, and its cases are tested there.
 
-    Nor is one whose remediation was resolved, rejected or filed (CFOP-709):
-    that IS the decision, and asking for an Ack on top asked for it twice --
-    34 of the 39 rows in the live queue were these, and none had been acked.
-    A remediation that is still open (needs-human here) leaves the row
-    waiting, and so does having no remediation at all."""
+    The rail used to apply that rule itself to the 80 newest investigations,
+    and showed nothing while 132 older ones waited. So: it shows a total
+    bigger than that window, it fetches no list to count from, and it has no
+    rule of its own left to drift."""
     r = _rail(tmp_path, "/events")
-    assert r["needs"] == [1, 4, 8, 9]
-    assert r["count"] == "4" and r["countHidden"] is False
+    assert r["count"] == "132" and r["countHidden"] is False
+    assert r["listsFetched"] == 0, "the rail fetched a list of investigations to count from"
+    assert r["decidesHere"] == "undefined", "the browser-side rule is back on window.CFOP"
 
 
 def test_a_triage_refreshes_the_rail_count(tmp_path):
@@ -337,9 +327,11 @@ def test_a_triage_refreshes_the_rail_count(tmp_path):
     assert "CFOP.refreshStatus()" in triage, "a verdict in the pane does not refresh the rail"
 
 
-def test_the_inbox_page_uses_the_rail_s_rule():
-    assert "CFOP.needsAction" in read("inbox.html"), (
-        "the Inbox queue must be the function the rail counts with, or the two numbers part")
+def test_the_inbox_page_asks_what_the_rail_asks():
+    """One endpoint for both, or the number beside "Inbox" and the queue next
+    to it part. The page's side is tested in test_inbox_waiting.py."""
+    assert "/api/investigations?waiting=1" in read("inbox.html")
+    assert "/api/investigations?waiting=1" in read("nav.js")
 
 
 def test_the_status_card_reads_what_it_shows(tmp_path):

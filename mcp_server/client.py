@@ -92,9 +92,14 @@ class CfopClient:
     async def start_investigation(self, alert):
         return await self._request("POST", "/v1/investigate", json=alert)
 
-    async def list_investigations(self, limit=50):
-        return await self._request("GET", "/api/investigations",
-                                   params={"limit": limit})
+    async def list_investigations(self, limit=50, waiting=False):
+        # waiting: the rows waiting on a human, from the whole history
+        # (CFOP-879). Sent only when asked for, so the plain list's request is
+        # the one it always was.
+        params = {"limit": limit}
+        if waiting:
+            params["waiting"] = "1"
+        return await self._request("GET", "/api/investigations", params=params)
 
     async def get_investigation(self, investigation_id):
         return await self._request("GET", f"/api/investigations/{investigation_id}")

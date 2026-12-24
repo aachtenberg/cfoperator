@@ -41,18 +41,25 @@ def register(mcp, client, settings):
             tool="get_investigation")
 
     @mcp.tool()
-    async def list_investigations(limit: int = 20) -> dict:
+    async def list_investigations(limit: int = 20, waiting: bool = False) -> dict:
         """List recent investigations (summary rows, newest first).
 
-        Rows carry the agent's `outcome` and the operator's `triage_action`
-        (null means still untriaged). Record a verdict with
-        triage_investigation; `outcome` is the agent's own conclusion and is
-        not editable.
+        Rows carry the agent's `outcome` and the operator's `triage_action`.
+        Record a verdict with triage_investigation; `outcome` is the agent's
+        own conclusion and is not editable.
+
+        A null `triage_action` is the normal state: most investigations never
+        get a verdict and are not waiting on anyone, so do not count nulls as
+        a backlog. Each row's `waiting` says whether it is waiting on a human
+        (needs_action, no verdict, remediation not already resolved, rejected
+        or filed). waiting=True returns only those rows, from the whole
+        history rather than the recent ones; `total` is how many there are.
 
         Requires scope: read.
         """
         return await guarded(
-            settings, "read", lambda: client.list_investigations(limit=limit),
+            settings, "read",
+            lambda: client.list_investigations(limit=limit, waiting=waiting),
             tool="list_investigations")
 
     # CFOP-138 landed this on console chat first, because that is where the
@@ -68,10 +75,11 @@ def register(mcp, client, settings):
         """Record the operator's verdict on an investigation.
 
         action is 'resolved' (the underlying problem is handled or moot) or
-        'ack' (seen and accepted, without claiming it is fixed). This is the
-        only way to take an investigation out of the console's Untriaged view
-        — resolving a remediation does NOT triage the investigation it came
-        from. note is required: it is the only record of the reasoning.
+        'ack' (seen and accepted, without claiming it is fixed). An
+        investigation with no remediation leaves the console's Inbox queue
+        only this way. Resolving a remediation writes no verdict on the
+        investigation it came from, though it does take it out of the Inbox.
+        note is required: it is the only record of the reasoning.
 
         Writes the human verdict to `triage_action`. It does not and cannot
         rewrite the agent's own `outcome`, which later investigations cite as

@@ -128,24 +128,19 @@
 
   /* ---- what "waiting on a human" means --------------------------------
    * An investigation the agent ended on needs_action, that no operator has
-   * triaged, and whose recommendation nobody has decided yet. One rule, here,
-   * because the rail's count and the Inbox page's queue must be the same
-   * number: the page calls CFOP.needsAction.
+   * triaged, and whose recommendation nobody has decided yet (CFOP-709: a
+   * remediation that was resolved or rejected IS that decision, and a filed
+   * one is in the tracker).
    *
-   * The third clause is CFOP-709. A remediation that was resolved or rejected
-   * IS the decision on that investigation's recommendation, and a filed one
-   * is in the tracker (with its own card on Inbox); asking for an Ack on top
-   * asked for the same decision twice. Measured the day it changed: 39 rows
-   * in the queue, 20 resolved, 12 rejected, 2 filed, 5 actually undecided —
-   * and not one had ever been acked. remediation_status is on the list row
-   * (the server links it); a row without one has no remediation and waits. */
-  var SETTLED = { resolved: true, rejected: true, filed: true };
-  function needsAction(rows) {
-    return (rows || []).filter(function (r) {
-      return r && r.outcome === 'needs_action' && !r.triage_action &&
-        !SETTLED[r.remediation_status];
-    });
-  }
+   * The rule is not here any more (CFOP-879). It was CFOP.needsAction, run
+   * over the 80 newest investigations this script had fetched, and a rule in
+   * the browser can only judge the rows the browser holds: the count said 0
+   * while 132 rows older than that window sat undecided. The server applies
+   * it to every row (investigation_is_waiting in agent/knowledge_base.py) and
+   * /api/investigations?waiting=1 answers with the rows and their total. The
+   * rail reads the total; the Inbox page reads the rows from the same
+   * endpoint, so the two are still one number. */
+  var WAITING_COUNT_URL = '/api/investigations?waiting=1&limit=0';
 
   /* ---- the status card -----------------------------------------------
    * Is the agent answering, on what build, through which provider, and when
@@ -216,8 +211,8 @@
       var r = ((d && d.reports) || [])[0];
       STATUS.sweep = r ? ['#' + r.id, clock(r.swept_at)].filter(Boolean).join(' · ') : '';
     }).catch(function () {}).then(paintStatus);
-    getJson('/api/investigations?limit=80').then(function (d) {
-      STATUS.inbox = needsAction(d && d.investigations).length;
+    getJson(WAITING_COUNT_URL).then(function (d) {
+      STATUS.inbox = Number(d && d.total) || 0;
     }).catch(function () {}).then(paintStatus);
   }
 
@@ -475,7 +470,7 @@
   // refreshStatus: a page that just changed what the card or the count shows
   // (an Ack on Inbox, a verdict on an investigation) asks for the re-read
   // instead of leaving the rail a minute behind the page beside it.
-  window.CFOP = { me: me, describe: describe, needsAction: needsAction, refreshStatus: loadStatus };
+  window.CFOP = { me: me, describe: describe, refreshStatus: loadStatus };
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);

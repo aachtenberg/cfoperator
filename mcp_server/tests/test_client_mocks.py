@@ -102,6 +102,25 @@ def test_triage_posts_action_and_note():
     assert seen["body"] == {"action": "ack"}
 
 
+def test_list_investigations_asks_for_the_waiting_rows_only_when_told():
+    """CFOP-879: waiting=1 is the rows waiting on a human, from the whole
+    history. The plain list's request stays the one it always was."""
+    seen = {}
+
+    def handler(request):
+        seen["path"] = request.url.path
+        seen["params"] = dict(request.url.params)
+        return httpx.Response(200, json={"investigations": [], "count": 0, "total": 132})
+
+    client = make_client(handler)
+    out = run(client.list_investigations(limit=5, waiting=True))
+    assert seen == {"path": "/api/investigations", "params": {"limit": "5", "waiting": "1"}}
+    assert out["total"] == 132
+
+    run(client.list_investigations(limit=5))
+    assert seen["params"] == {"limit": "5"}
+
+
 def test_404_maps_to_not_found_not_retryable():
     client = make_client(
         lambda request: httpx.Response(404, json={"error": "not found"}))
