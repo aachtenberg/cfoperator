@@ -108,12 +108,16 @@
 // list, the pipeline flags and the last sweep, read the way their own pages
 // read them and cut down to the rows that want a decision.
 //
-// "Needs action" is CFOP.needsAction (nav.js): outcome needs_action, not yet
-// triaged, and its remediation not already resolved, rejected or filed
-// (CFOP-709). The rail's count is the same function over the same request,
-// so the number beside "Inbox" is the length of this queue.
-const LIMIT=80;               // the investigations page's window; the tiles count within it
-const QUEUE_MAX=25;           // the page is a queue, not the archive — "Open all" is the archive
+// "Needs action" is the server's rule (investigation_is_waiting, CFOP-879):
+// outcome needs_action, no operator verdict, and its remediation not already
+// resolved, rejected or filed (CFOP-709). /api/investigations?waiting=1
+// answers with those rows, whatever their age, and how many there are in all.
+// The rail reads the same total, so the number beside "Inbox" is the length
+// of this queue. Until CFOP-879 this page worked the queue out itself from
+// the 80 newest investigations, and a row older than that was never in it.
+const LIMIT=80;               // the investigations page's window; the other tiles count within it
+const QUEUE_MAX=25;           // rows drawn before "Show all"; the count is of every waiting row
+const QUEUE_ALL=500;          // "Show all": the ceiling on one request, not a window on the count
 const RECENT=' Counted over the '+LIMIT+' most recent investigations.';
 const OC={resolved:'--accent',needs_action:'--orange',monitoring:'--cyan',escalated:'--red',failed:'--red'};
 const SC={queued:'--cyan',claimed:'--orange',executing:'--orange','pr-open':'--purple',verifying:'--cyan',
@@ -124,7 +128,7 @@ const RC={low:'--accent',med:'--orange',medium:'--orange',high:'--red'};
 const SEV={critical:'--red',warning:'--orange',info:'--cyan'};
 const FLAG_LABEL={queue_feed:'feed',queue_drain:'drain',queue_reap:'reap',queue_verify:'verify',queue_tracker:'tracker',
   queue_reverify:'re-verify',node_action_enabled:'node-action',model_dedupe:'model-dedupe',model_dedupe_fold:'model-folds'};
-let INV=[], REMS={}, REMID={}, FILED=[], FLAGS=null, SWEEP=null, ADMIN=false, LAST_SIG=null;
+let INV=[], QUEUE=[], WAITING=0, SHOWN=QUEUE_MAX, REMS={}, REMID={}, FILED=[], FLAGS=null, SWEEP=null, ADMIN=false, LAST_SIG=null;
 
 // LLM- and tracker-adjacent URLs: only http(s) reaches an href (same posture
 // as the list pages).
@@ -142,12 +146,13 @@ function setBanner(msg){ const b=document.getElementById('banner'); b.hidden=!ms
 async function load(){
   // A hidden tab has nobody looking; the visibilitychange hook below catches up.
   if(document.hidden) return;
-  // The investigations list is the page; without it there is nothing to show
-  // and the banner says so. The other three are enhancement: a failed one
-  // leaves its card as it was.
-  try{ INV=(await getJson('/api/investigations?limit='+LIMIT)).investigations||[]; setBanner(''); }
+  // The queue is the page; without it there is nothing to show and the banner
+  // says so. The rest is enhancement: a failed read leaves its card as it was.
+  try{ const d=await getJson('/api/investigations?waiting=1&limit='+SHOWN);
+    QUEUE=d.investigations||[]; WAITING=d.total!=null?Number(d.total):QUEUE.length; setBanner(''); }
   catch(e){ setBanner('Could not read investigations ('+e.message+').'); return; }
   await Promise.all([
+    getJson('/api/investigations?limit='+LIMIT).then(d=>{ INV=d.investigations||[]; }).catch(()=>{}),
     getJson('/api/remediations?limit=500').then(d=>{
       const rows=d.remediations||[]; REMS={}; REMID={};
       // Newest first, so first-seen wins (as on the investigations page).
@@ -158,16 +163,13 @@ async function load(){
     getJson('/api/sweep-reports?limit=1').then(d=>{ SWEEP=(d.reports||[])[0]||null; }).catch(()=>{})
   ]);
   // A poll that brought nothing new does not rebuild the page under the pointer (CFOP-95).
-  const sig=JSON.stringify([INV.map(r=>[r.id,r.outcome,r.triage_action,r.trigger,r.provider,r.remediation_id]),
+  const sig=JSON.stringify([QUEUE.map(r=>[r.id,r.trigger,r.provider,r.remediation_id,r.remediation_status]), WAITING,
+    INV.map(r=>r.outcome),
     Object.keys(REMID).map(k=>[k,REMID[k].status,REMID[k].tracker_key]), FLAGS, SWEEP&&[SWEEP.id,SWEEP.finding_count], ADMIN]);
   if(sig!==LAST_SIG){ LAST_SIG=sig; paint(); } else refreshAges();
   document.getElementById('updated').textContent='updated '+new Date().toLocaleTimeString();
 }
 
-// nav.js is the rule. Without it (the script failed to load) the page falls
-// back to the broader rule from before CFOP-709: that can list a row whose
-// remediation is already decided, and it cannot hide one that is not.
-function queue(){ return (window.CFOP&&window.CFOP.needsAction)?window.CFOP.needsAction(INV):INV.filter(r=>r.outcome==='needs_action'&&!r.triage_action); }
 function count(n, varname){ return n?badge(String(n), varname):''; }
 // tip: what the number counts (CFOP-707). The tiles count within the page's
 // window of recent investigations, which the tip says where it matters.
@@ -175,7 +177,9 @@ function kpi(label, n, tag, varname, href, tip){
   return `<a class="kpi" href="${href}"${tip?` title="${esc(tip)}"`:''}><span class="l">${esc(label)}</span>
     <span class="v"><span class="n">${n}</span>${badge(tag, n?varname:'--text-muted')}</span></a>`;
 }
-function linkedRem(r){ return REMS[r.id] || (r.remediation_id ? (REMID[r.remediation_id]||{id:r.remediation_id,status:''}) : null); }
+// A waiting row can be older than the remediations this page holds; its own
+// remediation_status (the server linked it) keeps the badge from going blank.
+function linkedRem(r){ return REMS[r.id] || (r.remediation_id ? (REMID[r.remediation_id]||{id:r.remediation_id,status:r.remediation_status||''}) : null); }
 function remBadge(r){
   const m=linkedRem(r);
   if(!m) return badge('no remediation','--text-muted','No queue row came out of this investigation. Its recommendation is in the investigation itself.');
@@ -183,10 +187,10 @@ function remBadge(r){
 }
 
 function paint(){
-  const by=o=>INV.filter(r=>r.outcome===o).length, q=queue();
+  const by=o=>INV.filter(r=>r.outcome===o).length, q=QUEUE;
   document.getElementById('kpis').innerHTML=
-    kpi('Investigations needing action', q.length, 'needs action', '--orange', '/investigations',
-      'Investigations that ended on needs action, that nobody has triaged, and whose remediation is not already resolved, rejected or filed. The same number as beside Inbox in the rail.')+
+    kpi('Investigations needing action', WAITING, 'needs action', '--orange', '/investigations',
+      'Investigations that ended on needs action, that nobody has triaged, and whose remediation is not already resolved, rejected or filed. Counted over every investigation, however old. The same number as beside Inbox in the rail.')+
     kpi('Escalated', by('escalated')+by('escalate'), 'escalated', '--red', '/investigations', gloss('outcome','escalated')+RECENT)+
     kpi('Monitoring', by('monitoring'), 'watching', '--cyan', '/investigations', gloss('outcome','monitoring')+RECENT)+
     kpi('Failed investigation runs', by('failed'), 'failed', '--red', '/investigations', gloss('outcome','failed')+RECENT)+
@@ -200,16 +204,20 @@ function paint(){
     return `<span class="stage${on?' on':''}${on&&k==='queue_drain'?' warn':''}"${glossAttr('flag',k)}><i aria-hidden="true"></i>${FLAG_LABEL[k]}<span class="sr-only"> ${on?'on':'off'}</span></span>`;
   }).join('')+'<a class="end" href="/remediations">Manage pipeline</a>';
 
-  document.getElementById('queue-count').innerHTML=count(q.length,'--orange');
-  document.getElementById('queue-empty').hidden=q.length>0;
-  document.getElementById('queue').innerHTML=q.slice(0,QUEUE_MAX).map(r=>`
+  document.getElementById('queue-count').innerHTML=count(WAITING,'--orange');
+  document.getElementById('queue-empty').hidden=WAITING>0;
+  document.getElementById('queue').innerHTML=q.map(r=>`
     <div class="q" id="q-${Number(r.id)}">
       <span class="id mono">#${Number(r.id)}</span>
       <div class="what"><a href="/investigations#${Number(r.id)}">${esc(String(r.trigger||'').slice(0,160))||'(no trigger recorded)'}</a>
         <span class="sub">${[r.provider?esc(r.provider):'', fmtTs(r.started_at)].filter(Boolean).join(' · ')}</span></div>
       <div class="do">${remBadge(r)}${ADMIN?`<button type="button" class="chip" data-ack="${Number(r.id)}" aria-label="Acknowledge investigation #${Number(r.id)}" title="Acknowledge: you have seen this and nothing more is needed here. It leaves this queue; the agent's own outcome is kept.">Ack</button>`:''}</div>
     </div>`).join('')+
-    (q.length>QUEUE_MAX?`<div class="empty"><a href="/investigations">${q.length-QUEUE_MAX} more in Investigations</a></div>`:'');
+    // The rest of the queue is asked for, not linked to: the Investigations
+    // page shows the newest rows, and what is left here is the oldest.
+    (WAITING>q.length?`<div class="empty">`+(SHOWN<QUEUE_ALL
+      ?`<button type="button" class="chip" data-all>Show all ${WAITING}</button>`
+      :`${WAITING-q.length} older ones follow as these are decided.`)+`</div>`:'');
 
   document.getElementById('filed-card').hidden=!FILED.length;
   document.getElementById('filed-count').innerHTML=count(FILED.length,'--text-secondary');
@@ -261,7 +269,9 @@ async function ack(id, btn){
 }
 document.addEventListener('click', e=>{
   const b=(e.target&&e.target.closest)?e.target.closest('button[data-ack]'):null;
-  if(b) ack(Number(b.getAttribute('data-ack')), b);
+  if(b) return ack(Number(b.getAttribute('data-ack')), b);
+  const all=(e.target&&e.target.closest)?e.target.closest('button[data-all]'):null;
+  if(all){ all.disabled=true; SHOWN=QUEUE_ALL; load(); }
 });
 
 // nav.js is deferred, so CFOP exists by DOMContentLoaded and not before.

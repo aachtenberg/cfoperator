@@ -479,6 +479,61 @@ class TestTriageInvestigation:
         assert tuple(enum) == tuple(found[0])
 
 
+class TestWaitingInvestigations:
+    """CFOP-879: the model could not ask what was waiting on a human.
+
+    On 2026-12-24 a chat agent told the operator the backlog was "probably
+    thousands of entries", having sampled old rows and found each one with a
+    null triage_action. The field is null on nearly every investigation, by
+    default; the tool's description said null "means still untriaged", and
+    there was no way to list the rows that were waiting. 132 were.
+    """
+
+    def test_it_can_ask_for_the_waiting_rows_and_how_many_there_are(self):
+        op, reg = _registry()
+        op.kb.get_waiting_investigations.return_value = (
+            [{"id": 6000, "outcome": "needs_action", "waiting": True}], 132)
+        out = reg.execute("list_investigations", {"waiting": True, "limit": 1})
+        assert out["success"] is True
+        assert out["total_waiting"] == 132, "the model cannot tell 1 row from 1 of 132"
+        assert out["count"] == 1 and out["investigations"][0]["id"] == 6000
+        op.kb.get_waiting_investigations.assert_called_once_with(1)
+        op.kb.get_recent_investigations.assert_not_called()
+
+    def test_the_plain_list_is_unchanged(self):
+        op, reg = _registry()
+        op.kb.get_recent_investigations.return_value = [{"id": 1, "waiting": False}]
+        out = reg.execute("list_investigations", {"limit": 5})
+        assert out == {"success": True, "count": 1,
+                       "investigations": [{"id": 1, "waiting": False}]}
+        op.kb.get_recent_investigations.assert_called_once_with(5)
+        op.kb.get_waiting_investigations.assert_not_called()
+
+    def test_the_schema_offers_the_argument(self):
+        _, reg = _registry()
+        params = reg.tools["list_investigations"]["schema"]["parameters"]
+        assert params["properties"]["waiting"]["type"] == "boolean"
+        assert params["required"] == []
+
+    def test_no_tool_calls_a_missing_verdict_untriaged(self):
+        """The sentence that produced the backlog of thousands. Pinned as a
+        class across every tool the model reads, not as today's wording of
+        one: "untriaged" for an empty triage_action is the misreading, and
+        the "Untriaged view" two descriptions pointed at left the console in
+        CFOP-696."""
+        _, reg = _registry()
+        assert len(reg.tools) > 20, "the registry is not the real one"
+        for name, tool in reg.tools.items():
+            assert "untriaged" not in tool["schema"]["description"].lower(), (
+                f"{name} describes an empty triage_action as untriaged; nearly every "
+                "investigation has one, and it does not mean the row is waiting")
+
+    def test_the_list_says_what_to_read_instead(self):
+        _, reg = _registry()
+        desc = reg.tools["list_investigations"]["schema"]["description"]
+        assert "`waiting`" in desc and "waiting=true" in desc
+
+
 class TestQueueGitopsPatch:
     """CFOP-160: the queue's one entry point from chat.
 

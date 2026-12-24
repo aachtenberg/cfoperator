@@ -87,10 +87,59 @@ def test_a_findings_id_that_names_no_row_is_absent(session):
 
 def test_the_list_payload_carries_the_status():
     """The field has to reach the list row, not only exist as a helper: the
-    rail's count is computed from /api/investigations and nothing else."""
+    console reads it off /api/investigations and nothing else."""
     from pathlib import Path
     src = Path(kb.__file__).read_text(encoding="utf-8")
     start = src.index("def get_recent_investigations")
     body = src[start:start + 3000]
     assert "_linked_remediation_statuses(session, investigations)" in body
-    assert '"remediation_status": remediation_status.get(inv.id)' in body
+    assert "_investigation_list_row(inv, remediation_status.get(inv.id))" in body
+    row = kb._investigation_list_row(_listed(), "rejected")
+    assert row["remediation_status"] == "rejected"
+
+
+# --- waiting on a human: the rule (CFOP-879) --------------------------------
+# The query that applies it to every row runs against a real Postgres in
+# test_waiting_investigations_pg.py. These are the rule and the row alone.
+
+def _listed(outcome="needs_action", triage_action=None, findings=None):
+    return SimpleNamespace(
+        id=10, started_at=_T0, completed_at=None, trigger="t", outcome=outcome,
+        triage_action=triage_action, duration_seconds=1.0, tool_calls_count=0,
+        findings=findings or {})
+
+
+@pytest.mark.parametrize("outcome,triage_action,remediation_status,waits", [
+    ("needs_action", None, None, True),            # nobody has decided anything
+    ("needs_action", "", None, True),              # an empty verdict is no verdict
+    ("needs_action", None, "needs-human", True),   # its remediation is still open
+    ("needs_action", None, "queued", True),
+    ("needs_action", "ack", None, False),          # an operator answered
+    ("needs_action", "resolved", "needs-human", False),
+    ("needs_action", None, "resolved", False),     # the remediation IS the decision
+    ("needs_action", None, "rejected", False),
+    ("needs_action", None, "filed", False),        # it is in the tracker
+    ("resolved", None, None, False),               # the rest never asked for anyone
+    ("monitoring", None, None, False),
+    ("escalated", None, None, False),
+    ("in_progress", None, None, False),
+])
+def test_what_waiting_means(outcome, triage_action, remediation_status, waits):
+    assert kb.investigation_is_waiting(outcome, triage_action, remediation_status) is waits
+
+
+def test_an_empty_verdict_alone_is_not_waiting():
+    """The misreading this issue came from: triage_action is empty on nearly
+    every investigation there is, and a chat agent that took that to mean
+    "untriaged" reported a backlog of thousands. Whatever the outcome, an
+    empty verdict on its own asks nobody for anything."""
+    for outcome in kb.VALID_OUTCOMES:
+        if outcome != "needs_action":
+            assert not kb.investigation_is_waiting(outcome, None, None), outcome
+
+
+def test_every_list_row_says_whether_it_waits():
+    assert kb._investigation_list_row(_listed(), None)["waiting"] is True
+    assert kb._investigation_list_row(_listed(), "rejected")["waiting"] is False
+    assert kb._investigation_list_row(_listed(triage_action="ack"), None)["waiting"] is False
+    assert kb._investigation_list_row(_listed(outcome="resolved"), None)["waiting"] is False

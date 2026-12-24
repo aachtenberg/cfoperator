@@ -129,9 +129,12 @@ def test_the_list_payload_carries_the_operator_verdict():
     it — a resolved row would keep sitting in the needs_action pile looking
     unhandled, which is the visible half of the gap this issue closes."""
     src = (ROOT / "agent" / "knowledge_base.py").read_text(encoding="utf-8")
+    # The row is built in one place for the recent list and the waiting one
+    # (CFOP-879); the list has to go through it and it has to carry the field.
     start = src.index("def get_recent_investigations")
-    body = src[start:start + 2000]
-    assert '"triage_action": inv.triage_action' in body
+    assert "_investigation_list_row(inv, " in src[start:start + 800]
+    start = src.index("def _investigation_list_row")
+    assert '"triage_action": inv.triage_action' in src[start:start + 3000]
 
 
 def test_the_list_shows_and_filters_on_the_verdict():

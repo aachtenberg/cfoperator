@@ -909,10 +909,16 @@ class ToolRegistry:
                 'name': 'list_investigations',
                 'description': (
                     'List recent investigations with triggers, the agent\'s outcome, and the '
-                    'operator\'s triage_action (null means still untriaged). Use this to see what '
-                    'the agent has investigated and how long it took. `outcome` is the agent\'s own '
-                    'conclusion and is not editable; the operator\'s verdict is `triage_action` — '
-                    'set it with triage_investigation.'
+                    'operator\'s triage_action. Use this to see what the agent has investigated '
+                    'and how long it took. `outcome` is the agent\'s own conclusion and is not '
+                    'editable; the operator\'s verdict is `triage_action` — set it with '
+                    'triage_investigation. A null triage_action is the normal state: most '
+                    'investigations never get a verdict and are NOT waiting on anyone, so never '
+                    'count nulls as a backlog. Each row\'s `waiting` says whether it is waiting on '
+                    'a human: needs_action, no verdict, and its remediation not already resolved, '
+                    'rejected or filed. Pass waiting=true for only those rows, from the whole '
+                    'history rather than the recent ones; that is the console\'s Inbox queue, and '
+                    '`total_waiting` is its full length.'
                 ),
                 'parameters': {
                     'type': 'object',
@@ -920,6 +926,13 @@ class ToolRegistry:
                         'limit': {
                             'type': 'integer',
                             'description': 'Number of investigations to return (default 10)'
+                        },
+                        'waiting': {
+                            'type': 'boolean',
+                            'description': (
+                                'true: only the investigations waiting on a human (the Inbox '
+                                'queue), whatever their age. Default false: the most recent '
+                                'investigations of every kind.')
                         }
                     },
                     'required': []
@@ -969,9 +982,10 @@ class ToolRegistry:
                 'mutating': True,  # its HTTP twin is ROLE_ADMIN (CFOP-124 gates this)
                 'description': (
                     'Record the operator\'s verdict on an investigation when they say it is '
-                    'handled, verified, or no longer worth chasing. This is the ONLY way to take '
-                    'an investigation out of the console\'s Untriaged view — closing a sweep '
-                    'finding or a remediation does NOT triage the investigation they came from. '
+                    'handled, verified, or no longer worth chasing. An investigation with no '
+                    'remediation leaves the console\'s Inbox queue only this way. Closing a sweep '
+                    'finding or a remediation writes no verdict on the investigation it came from '
+                    '(a resolved, rejected or filed remediation does take it out of the Inbox). '
                     'Use get_investigation first to confirm the id. This records the HUMAN verdict '
                     'in triage_action; it does not and cannot rewrite the agent\'s own outcome.'
                 ),
@@ -1709,9 +1723,20 @@ class ToolRegistry:
         except Exception as e:
             return {'error': str(e)}
 
-    def _list_investigations(self, limit: int = 10) -> Dict[str, Any]:
-        """List recent investigations."""
+    def _list_investigations(self, limit: int = 10, waiting: bool = False) -> Dict[str, Any]:
+        """List recent investigations, or the ones waiting on a human.
+
+        waiting=True is the Inbox queue (CFOP-879): every waiting row whatever
+        its age, with total_waiting saying how many there are beyond `limit`.
+        Without it the model had the recent rows and their triage_action, read
+        the nulls as a backlog, and reported thousands of untriaged entries on
+        a day when 132 rows were waiting.
+        """
         try:
+            if waiting:
+                investigations, total = self.operator.kb.get_waiting_investigations(limit)
+                return {'success': True, 'count': len(investigations), 'total_waiting': total,
+                        'investigations': investigations}
             investigations = self.operator.kb.get_recent_investigations(limit)
             return {'success': True, 'count': len(investigations), 'investigations': investigations}
         except Exception as e:

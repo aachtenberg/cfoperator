@@ -24,7 +24,7 @@ Scopes form a hierarchy: `remediate` ⊃ `investigate` ⊃ `read`.
 
 | Tool | Scope | Notes |
 |------|-------|-------|
-| `list_investigations(limit=20)` | read | Recent investigation summaries, newest first. Rows carry the agent's `outcome` and the operator's `triage_action` (null = untriaged) |
+| `list_investigations(limit=20, waiting=False)` | read | Recent investigation summaries, newest first. Rows carry the agent's `outcome`, the operator's `triage_action` and `waiting`. A null `triage_action` is the normal state, not a backlog: `waiting` says whether a row is waiting on a human. `waiting=True` returns only those rows, from the whole history, with `total` |
 | `get_investigation(investigation_id)` | read | Full findings + conclusion |
 | `list_remediations(status=None, limit=50)` | read | Queue rows; statuses: queued, claimed, executing, pr-open, verifying, resolved, failed, needs-human, filed (handed to the issue tracker), rejected |
 | `get_remediation(remediation_id)` | read | Full row: payload, result, PR URL |

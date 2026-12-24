@@ -193,8 +193,8 @@ func (p Presence) promptSection(canAct bool) string {
 				"to close or act on a row, do it with the `cfoperator` tool: approve, reject or " +
 				"resolve a remediation, or triage an investigation. Do not do those unless they " +
 				"asked, and do not claim you did if the tool returned an error. Closing a " +
-				"remediation does not triage the investigation it came from — if they want the " +
-				"investigation out of Untriaged, triage it too. `cfassist attach <investigation-id>` " +
+				"remediation writes no verdict on the investigation it came from — if they want " +
+				"one recorded there, triage it too. `cfassist attach <investigation-id>` " +
 				"is a different, read-only session.")
 		} else if p.CanRead {
 			b.WriteString("\n\nThis input is not an interactive session. The `cfoperator` tool is " +

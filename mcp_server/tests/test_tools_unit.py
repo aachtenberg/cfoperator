@@ -36,8 +36,9 @@ class StubClient:
         self.calls.append(("start_investigation", alert))
         return {"status": "accepted", "alert_id": "a-1", "queue_depth": 1}
 
-    async def list_investigations(self, limit=50):
-        self.calls.append(("list_investigations", limit))
+    async def list_investigations(self, limit=50, waiting=False):
+        self.calls.append(("list_investigations", limit, waiting) if waiting
+                          else ("list_investigations", limit))
         return {"investigations": [{"id": 5}], "count": 1}
 
     async def get_investigation(self, investigation_id):
@@ -349,6 +350,19 @@ def test_prompts_registered_from_skills_dir():
 
 
 # --- audit logging ---
+
+def test_list_investigations_passes_waiting_through():
+    """CFOP-879: the tool can ask what is waiting on a human, and its
+    description no longer calls an empty triage_action untriaged."""
+    server, stub = make(scopes={"read"})
+    call(server, "list_investigations", {"limit": 3, "waiting": True})
+    call(server, "list_investigations", {"limit": 3})
+    assert stub.calls == [("list_investigations", 3, True), ("list_investigations", 3)]
+    tools = {t.name: t for t in asyncio.run(server.list_tools())}
+    assert "waiting" in tools["list_investigations"].inputSchema["properties"]
+    for name, tool in tools.items():
+        assert "untriaged" not in (tool.description or "").lower(), name
+
 
 def test_tool_calls_emit_audit_lines(caplog):
     server, stub = make(scopes={"read"})

@@ -221,7 +221,6 @@ function paint(){
     (tri?chip('__triaged', 'Triaged', tri):'')+
     chip('', 'All', ALL.length);
   let rows=filter==='__triaged'?ALL.filter(r=>r.triage_action)
-           :filter==='__untriaged'?ALL.filter(r=>!r.triage_action)
            :filter?ALL.filter(r=>r.outcome===filter):ALL;
   // Only what a list row carries: the host lives in findings, which the
   // list API does not return (it is on the drill-in), so it is not offered.
