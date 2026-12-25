@@ -101,6 +101,14 @@ class BearerAuthMiddleware:
         self.store = store
         self._expected = f"Bearer {token}" if token else None
 
+    def attach_store(self, store):
+        """Take the store when the auth database answers after startup. One
+        assignment, None to a store and never back, so a request in flight
+        finishes on whichever it read."""
+        self.store = store
+        logger.info("auth database connected — bearer tokens now resolve "
+                    "against it, each with its own identity")
+
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)

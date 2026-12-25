@@ -4,7 +4,7 @@ import logging
 
 from mcp.server.fastmcp import FastMCP
 
-from auth.bootstrap import init_auth_store
+from auth.bootstrap import init_auth_store, retry_auth_store
 from mcp_server.auth import BearerAuthMiddleware
 from mcp_server.client import CfopClient
 from mcp_server.prompts import playbooks
@@ -52,13 +52,19 @@ def run(settings):
     # scopes; without one, every client shares CFOP_MCP_TOKEN and the
     # process-wide CFOP_MCP_SCOPES grant. It is seeded elsewhere — this process
     # only verifies credentials, it does not create accounts.
-    app = server.streamable_http_app()
+    #
+    # The check wraps the app rather than going through add_middleware, which
+    # builds the instance out of reach: a database that was not up when this
+    # process started is retried, and the store has to be handed to the one
+    # middleware that is serving (CFOP-881).
     store = init_auth_store(seed_admin=False)
+    app = BearerAuthMiddleware(server.streamable_http_app(),
+                               token=settings.token, store=store)
     if store is None:
         logger.warning(
             "no auth database — falling back to the shared CFOP_MCP_TOKEN, which "
             "grants every client the same %s scopes", sorted(settings.scopes))
-    app.add_middleware(BearerAuthMiddleware, token=settings.token, store=store)
+        retry_auth_store(app.attach_store, seed_admin=False)
     logger.info("cfoperator-mcp on http://%s:%d/mcp (agent: %s, scopes: %s)",
                 settings.host, settings.port, settings.agent_url,
                 sorted(settings.scopes))

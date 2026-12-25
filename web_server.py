@@ -30,7 +30,7 @@ from cfshared.version import build_version
 from web_auth import (
     ROLE_ADMIN, current_token, install_auth, require_console_admin, require_role,
     require_token_scope)
-from auth.bootstrap import init_auth_store
+from auth.bootstrap import auth_db_enabled, init_auth_store, retry_auth_store
 from auth.models import (
     EVENT_COCKPIT_BRIDGE, EVENT_COCKPIT_SESSION, EVENT_LLM_KEY, EVENT_LLM_SCOPE, EVENT_MCP_CONNECTOR,
     EVENT_REMEDIATION_ALLOWLIST, EVENT_TOKEN_CREATED, EVENT_TOKEN_REVOKED, ROLE_MEMBER)
@@ -370,13 +370,28 @@ class WebServer:
         # when no auth database is reachable, which drops the console back to
         # the legacy single-user environment credentials rather than taking it
         # offline — see auth/bootstrap.py.
+        #
+        # None is not final (CFOP-881). The agent starts without its database,
+        # so a console that came up first keeps trying and takes the store when
+        # the database answers; the one attempt this used to make left the
+        # console answering 503 until the pod was restarted by hand.
         self.auth_store = init_auth_store()
-        if self.auth_store is not None:
+        store_pending = self.auth_store is None and auth_db_enabled()
+        if self.auth_store is not None or store_pending:
             # Registered before install_auth so the gate covers these routes
             # too — user and token management must sit behind the same
             # authentication as everything else, not in front of it.
-            self.app.register_blueprint(build_auth_blueprint(self.auth_store))
-        self.auth = install_auth(self.app, ui_dir='ui', store=self.auth_store)
+            #
+            # Registered now even with no store yet, because Flask takes no
+            # blueprint after the first request; the routes read the store per
+            # request and answer 503 until there is one.
+            self.app.register_blueprint(build_auth_blueprint(lambda: self.auth_store))
+        self.auth = install_auth(self.app, ui_dir='ui', store=self.auth_store,
+                                 store_pending=store_pending)
+        if store_pending:
+            # Last, so everything _attach_auth_store touches already exists:
+            # the database can answer on the first retry.
+            retry_auth_store(self._attach_auth_store)
 
         logger.info(f"Web server initialized on {host}:{port}")
 
@@ -3587,6 +3602,13 @@ class WebServer:
         store.record(EVENT_TOKEN_REVOKED, actor=_actor(), target=row['token_prefix'],
                      source_ip=request.remote_addr, token_id=row['id'],
                      label=row['label'], cockpit=True)
+
+    def _attach_auth_store(self, store) -> None:
+        """Take the auth store from the retry thread: the database answered
+        after startup. Every reader of ``auth_store`` looks it up per request,
+        so they all see it from the next request on."""
+        self.auth_store = store
+        self.auth.attach_store(store)
 
     def run(self):
         """Start the web server using Waitress (blocking, production-ready)."""

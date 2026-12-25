@@ -112,12 +112,33 @@ def build_auth_blueprint(store) -> Blueprint:
     Takes the store as an argument rather than importing a module-level
     singleton so the console can register the same routes against a test
     database, and so an app with no auth database simply never registers them.
+
+    ``store`` may instead be a function that returns the store, or None while
+    there is none yet. The console passes that (CFOP-881): Flask takes no
+    blueprint after its first request, so a console whose auth database had not
+    answered at startup has to register these routes before it has a store, and
+    each of them answers 503 until it does.
     """
+    current = store if callable(store) else (lambda: store)
     bp = Blueprint("auth_api", __name__, url_prefix="/api/auth")
 
+    @bp.before_request
+    def need_store():
+        # Runs after the console gate, so a caller without credentials still
+        # gets the gate's answer. Refused here on purpose: left to the
+        # handlers, a missing store is an AttributeError that _guarded logs as
+        # a failure, traceback and all, for every request an admin's page makes.
+        if current() is None:
+            return jsonify({
+                "error": "authentication backend unavailable",
+                "detail": "users and tokens live in the auth database, which "
+                          "has not answered yet",
+            }), 503
+        return None
+
     def audit(event: str, target: str | None = None, **detail) -> None:
-        store.record(event, actor=_actor(), target=target,
-                     source_ip=request.remote_addr, **detail)
+        current().record(event, actor=_actor(), target=target,
+                         source_ip=request.remote_addr, **detail)
 
     def payload() -> dict:
         data = request.get_json(silent=True)
@@ -129,14 +150,14 @@ def build_auth_blueprint(store) -> Blueprint:
     @require_role(ROLE_ADMIN)
     @_guarded
     def list_users():
-        return jsonify({"users": store.list_users()})
+        return jsonify({"users": current().list_users()})
 
     @bp.post("/users")
     @require_role(ROLE_ADMIN)
     @_guarded
     def create_user():
         data = payload()
-        user = store.create_user(
+        user = current().create_user(
             data.get("username") or "",
             data.get("password") or "",
             role=data.get("role") or ROLE_MEMBER,
@@ -159,7 +180,7 @@ def build_auth_blueprint(store) -> Blueprint:
         if is_active is not None and not isinstance(is_active, bool):
             raise AuthError("is_active must be true or false")
 
-        user = store.update_user(
+        user = current().update_user(
             user_id, role=data.get("role"), is_active=is_active, actor=_actor(),
         )
         # Deactivation gets its own event: "who switched off whose account, and
@@ -178,7 +199,7 @@ def build_auth_blueprint(store) -> Blueprint:
         Deliberately does not require the target's current password — an admin
         who could be asked for it would not need this route.
         """
-        user = store.set_password(user_id, payload().get("password") or "", actor=_actor())
+        user = current().set_password(user_id, payload().get("password") or "", actor=_actor())
         audit(EVENT_PASSWORD_CHANGED, target=user["username"], reset_by_admin=True)
         return jsonify(user)
 
@@ -205,12 +226,12 @@ def build_auth_blueprint(store) -> Blueprint:
 
         # Re-proving the current password is what stops a stolen or borrowed
         # session from being turned into permanent account ownership.
-        if store.verify_login(user["username"], data.get("current_password") or "") is None:
+        if current().verify_login(user["username"], data.get("current_password") or "") is None:
             logger.warning("password change refused for %s: wrong current password",
                            user["username"])
             return jsonify({"error": "current password is incorrect"}), 403
 
-        store.set_password(user["id"], new_password, actor=user["username"])
+        current().set_password(user["id"], new_password, actor=user["username"])
         audit(EVENT_PASSWORD_CHANGED, target=user["username"], self_service=True)
         return jsonify({"ok": True})
 
@@ -220,14 +241,14 @@ def build_auth_blueprint(store) -> Blueprint:
     @_guarded
     def list_tokens():
         if _effective_role() == ROLE_ADMIN:
-            return jsonify({"tokens": store.list_tokens()})
+            return jsonify({"tokens": current().list_tokens()})
 
         user_id = _caller_user_id()
         if user_id is None:
             # No owner to filter on. An unfiltered list would hand every token
             # row in the deployment to the weakest credential there is.
             return jsonify({"tokens": []})
-        return jsonify({"tokens": store.list_tokens(created_by=user_id)})
+        return jsonify({"tokens": current().list_tokens(created_by=user_id)})
 
     @bp.post("/tokens")
     @_guarded
@@ -262,7 +283,7 @@ def build_auth_blueprint(store) -> Blueprint:
             except (TypeError, ValueError):
                 raise AuthError("investigation_id must be a number")
 
-        row, secret = store.create_token(
+        row, secret = current().create_token(
             data.get("label") or "",
             scopes or [],
             created_by=_caller_user_id(),
@@ -290,7 +311,7 @@ def build_auth_blueprint(store) -> Blueprint:
         if _effective_role() != ROLE_ADMIN:
             user_id = _caller_user_id()
             owned = (
-                {t["id"] for t in store.list_tokens(created_by=user_id)}
+                {t["id"] for t in current().list_tokens(created_by=user_id)}
                 if user_id is not None else set()
             )
             if token_id not in owned:
@@ -302,7 +323,7 @@ def build_auth_blueprint(store) -> Blueprint:
                     "detail": "a member may only revoke tokens they created",
                 }), 403
 
-        row = store.revoke_token(token_id, actor=_actor())
+        row = current().revoke_token(token_id, actor=_actor())
         audit(EVENT_TOKEN_REVOKED, target=row["token_prefix"],
               token_id=row["id"], label=row["label"])
         return jsonify(row)
@@ -321,7 +342,7 @@ def build_auth_blueprint(store) -> Blueprint:
         limit = max(1, min(limit, _MAX_AUDIT_LIMIT))
 
         return jsonify({
-            "audit": store.recent_audit(limit=limit, event=request.args.get("event") or None),
+            "audit": current().recent_audit(limit=limit, event=request.args.get("event") or None),
             "limit": limit,
         })
 
