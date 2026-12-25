@@ -60,7 +60,7 @@ that created it.
 |----------|---------|---------|
 | `CFOP_AUTH_DB_URL` | derived | Override the auth DSN outright |
 | `POSTGRES_HOST` / `_PORT` / `_DB` / `_USER` / `_PASSWORD` | `postgres:5432/cfoperator` | Where auth looks for its database. `KNOWLEDGE_BASE_PG_*` is accepted as a fallback |
-| `CFOP_AUTH_DB_DISABLED` | unset | Force legacy single-user mode even if a database is reachable |
+| `CFOP_AUTH_DB_DISABLED` | unset | Force legacy single-user mode even if a database is reachable. Also what stops the console retrying a database it does not have |
 | `CFOP_SESSION_SECRET` | — | Signs session cookies; without it, cookies break on restart and across replicas |
 | `CFOP_AUTH_DISABLED` | unset | Opens the console entirely. **Local docker-compose only** — it logs a loud warning on every start |
 | `CFOP_UI_USERNAME` / `CFOP_UI_PASSWORD_HASH` | — | Legacy credentials, now the bootstrap path for the first admin |
@@ -117,13 +117,33 @@ at the next restart, and under `strategy: Recreate` that restart is an outage.
 
 ## Failure modes
 
-**Database unreachable at startup.** The auth store is opened once, when the
-agent starts. If that fails, the console falls back to legacy environment
-credentials and logs the error — and legacy mode needs `CFOP_UI_USERNAME`,
-`CFOP_UI_PASSWORD_HASH` and `CFOP_API_TOKEN` all set. The documented deploy sets
-none of them, so every non-exempt route returns 503, only `/api/health` and
-`/metrics` answer, and it stays that way until the pod restarts with the
-database reachable. This is not a fall-open.
+**Database unreachable at startup.** The agent starts anyway, and the console
+picks the database up when it answers: no restart. The first attempt is inline;
+when it fails, a background thread tries again after 2 seconds, backing off to
+once every 30, for as long as the process runs. When the database answers, the
+tables are created and the first admin seeded exactly as on a normal start, and
+the console is in database mode from the next request.
+
+Until then the console falls back to legacy environment credentials, and legacy
+mode needs `CFOP_UI_USERNAME`, `CFOP_UI_PASSWORD_HASH` and `CFOP_API_TOKEN` all
+set. The documented deploy sets none of them, so in that window every non-exempt
+route returns 503 `authentication backend unavailable`, and only `/api/health`
+and `/metrics` answer. This is not a fall-open. A deploy that does keep the
+legacy credentials can log in with them during the window; that session ends
+when the database takes over, and `/api/auth/*` answers 503 until it does.
+
+`cfoperator-mcp` does the same: it runs on the shared `CFOP_MCP_TOKEN` until its
+database answers, then resolves each bearer token against it.
+
+The log says which state it is in. `retrying the auth database at <host>` when
+the retry starts, `still not answering` when the error changes (and every ten
+minutes when it does not), `auth database connected at <host>, Ns after startup`
+when it is over. A deploy with no auth database at all would retry for ever, so
+it sets `CFOP_AUTH_DB_DISABLED=true`.
+
+It used to be one attempt (CFOP-881). On 2026-12-25 the console started 44
+seconds before its database and answered 503 "console auth is not configured"
+for ten hours, until the pod was restarted by hand.
 
 **Database unreachable mid-request.** 503, never 401 and never 2xx. A lookup
 that cannot run is an outage, not "no such user" — answering 401 would send a

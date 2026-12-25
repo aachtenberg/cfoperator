@@ -120,7 +120,14 @@
           return;
         }
         if (res.status === 429) return fail('Too many attempts. Try again in a few minutes.');
-        if (res.status === 503) return fail('Console auth is not configured on the server.');
+        if (res.status === 503) {
+          // Two different 503s: no credentials configured at all, or a sign-in
+          // database that is not answering. The second clears up by itself.
+          const data = await res.json().catch(() => ({}));
+          return fail(data.error === 'authentication backend unavailable'
+            ? 'The sign-in database is not answering yet. Try again in a moment.'
+            : 'Console auth is not configured on the server.');
+        }
         fail('Invalid credentials.');
       } catch (_) {
         fail('Could not reach the server.');

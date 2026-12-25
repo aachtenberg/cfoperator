@@ -47,6 +47,12 @@ never an implicit "no such user". The deploy order is secrets first, then image,
 so this window should not occur — but "misconfigured" must never silently mean
 "unprotected".
 
+A database that had not answered when the console started is the same closed
+door, with one difference: it opens by itself. The store is attached when the
+database answers (``attach_store``, driven by ``auth.bootstrap.retry_auth_store``)
+and until then the console is in whatever legacy mode the environment allows,
+which for a deploy without legacy credentials is the 503.
+
 ``CFOP_AUTH_DISABLED=true`` bypasses everything for local docker-compose work.
 It logs a loud warning on every start so it cannot be set in a deployed
 environment unnoticed.
@@ -298,10 +304,14 @@ def require_token_scope(scope: str):
 class ConsoleAuth:
     """Holds the configured credentials and installs the Flask hooks."""
 
-    def __init__(self, app, ui_dir: str = "ui", store=None):
+    def __init__(self, app, ui_dir: str = "ui", store=None, store_pending: bool = False):
         self.app = app
         self.ui_dir = ui_dir
         self.store = store
+        # True while an auth database is expected but has not answered yet. It
+        # changes no decision, only what the console says about itself: "not
+        # configured" sends an operator to the secrets, and this is not that.
+        self.store_pending = bool(store_pending) and store is None
         self.disabled = os.getenv("CFOP_AUTH_DISABLED", "").lower() in ("1", "true", "yes")
         self.username = os.getenv("CFOP_UI_USERNAME", "")
         self.password_hash = os.getenv("CFOP_UI_PASSWORD_HASH", "")
@@ -329,6 +339,12 @@ class ConsoleAuth:
                 "CONSOLE AUTH DISABLED (CFOP_AUTH_DISABLED) — :8083 is fully open. "
                 "This must only ever be set for local development."
             )
+        elif not self.configured and self.store_pending:
+            logger.error(
+                "Console auth is waiting for the auth database, and there are no "
+                "legacy credentials to use meanwhile — all non-exempt routes will "
+                "return 503 until it answers."
+            )
         elif not self.configured:
             logger.error(
                 "Console auth is enabled but unconfigured (need an auth database, or "
@@ -345,9 +361,31 @@ class ConsoleAuth:
                 )
         else:
             logger.info(
-                "Console auth active in legacy single-user mode (user=%s) — no auth "
-                "database configured", self.username,
+                "Console auth active in legacy single-user mode (user=%s) — %s",
+                self.username,
+                "until the auth database answers" if self.store_pending
+                else "no auth database configured",
             )
+
+    def attach_store(self, store) -> None:
+        """Switch to database mode: the auth database answered after startup.
+
+        Called from the retry thread while requests are being served, which is
+        safe because the change is one-way and one assignment. ``store`` only
+        ever goes from None to a store, so a request that read None finishes on
+        the legacy path it started on, and no check of ``self.store is not
+        None`` can be followed by a None.
+
+        A session cookie issued in legacy mode carries no user id, so the next
+        request it rides on finds no such user and is sent to log in again:
+        nothing authenticated against the environment carries over.
+        """
+        self.store = store
+        self.store_pending = False
+        logger.info(
+            "Console auth active (database-backed users and API tokens) — "
+            "the auth database answered after startup"
+        )
 
     @property
     def configured(self) -> bool:
@@ -462,11 +500,7 @@ class ConsoleAuth:
             return None
 
         if not self.configured:
-            return jsonify({
-                "error": "console auth is not configured",
-                "detail": "no auth database, and CFOP_UI_USERNAME / "
-                          "CFOP_UI_PASSWORD_HASH / CFOP_API_TOKEN are unset",
-            }), 503
+            return self._unconfigured()
 
         # A credential store that cannot be reached is an error, not a denial:
         # answering 401 would be indistinguishable from a wrong password, and
@@ -488,8 +522,16 @@ class ConsoleAuth:
                 return None
             # Re-check the account on every request so deactivating a user takes
             # effect immediately rather than whenever their cookie expires.
+            #
+            # A cookie from legacy mode names no database user, and reaches here
+            # whenever the store arrives after it was issued. It is not asked
+            # about: SQLAlchemy answers a lookup by a NULL key with a warning
+            # that it "may raise an error in a future release", and this gate
+            # would report that error as an outage to that browser until its
+            # cookie expired.
+            user_id = session.get("cfop_user_id")
             try:
-                user = self.store.get_user(session.get("cfop_user_id"))
+                user = self.store.get_user(user_id) if user_id is not None else None
             except Exception as exc:
                 logger.error("session user lookup failed: %s", exc)
                 return jsonify({"error": "authentication backend unavailable"}), 503
@@ -501,6 +543,23 @@ class ConsoleAuth:
         if _wants_html():
             return redirect(url_for("login", next=request.full_path))
         return jsonify({"error": "authentication required"}), 401
+
+    def _unconfigured(self):
+        """The 503 for a console with nothing to check a credential against."""
+        if self.store_pending:
+            # Worded as the outage it is. No host or error text: this answers
+            # callers who have not authenticated, and the log has both.
+            return jsonify({
+                "error": "authentication backend unavailable",
+                "detail": "the auth database has not answered since the console "
+                          "started; it is retried in the background and login "
+                          "will work once it does",
+            }), 503
+        return jsonify({
+            "error": "console auth is not configured",
+            "detail": "no auth database, and CFOP_UI_USERNAME / "
+                      "CFOP_UI_PASSWORD_HASH / CFOP_API_TOKEN are unset",
+        }), 503
 
     # ---- login --------------------------------------------------------
 
@@ -541,7 +600,7 @@ class ConsoleAuth:
                 return jsonify({"error": "too many attempts, try again later"}), 429
 
             if not self.configured:
-                return jsonify({"error": "console auth is not configured"}), 503
+                return self._unconfigured()
 
             data = request.get_json(silent=True) or request.form
             user = (data.get("username") or "").strip()
@@ -632,6 +691,8 @@ def _legacy_token_identity():
     )
 
 
-def install_auth(app, ui_dir: str = "ui", store=None) -> ConsoleAuth:
+def install_auth(app, ui_dir: str = "ui", store=None,
+                 store_pending: bool = False) -> ConsoleAuth:
     """Attach console auth to a Flask app. Call after routes are registered."""
-    return ConsoleAuth(app, ui_dir=ui_dir, store=store).register()
+    return ConsoleAuth(app, ui_dir=ui_dir, store=store,
+                       store_pending=store_pending).register()

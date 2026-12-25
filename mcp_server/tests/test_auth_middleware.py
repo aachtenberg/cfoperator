@@ -254,3 +254,59 @@ def test_acting_token_names_the_credential_for_the_audit_line(store, admin):
     seen, _sent = probe(f"Bearer {secret}", store=store)
     assert acting_token(seen[0]).label == "event-runtime"
     assert acting_token(seen[0]).token_id is not None
+
+
+# ---- a database that answers after startup (CFOP-881) -----------------
+
+
+def drive(mw, auth_header):
+    """One request through a middleware that outlives it, as the serving one
+    does. ``probe`` builds a new middleware per call, which is the one thing
+    these two tests cannot have."""
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "headers": [(b"authorization", auth_header.encode())],
+             "path": "/mcp"}
+    asyncio.run(mw(scope, lambda: None, send))
+    return scope, sent[0]["status"]
+
+
+async def passthrough(scope, receive, send):
+    await send({"type": "http.response.start", "status": 200, "headers": []})
+    await send({"type": "http.response.body", "body": b"ok"})
+
+
+def test_a_store_attached_after_startup_takes_over_from_the_shared_token(store, admin):
+    """The MCP pod started before its database on 2026-12-25 and ran on the
+    shared token until it was restarted ten hours later. Per-token identity
+    has to arrive with the database, on the middleware already serving."""
+    _row, secret = store.create_token("dashboard", ["read"], created_by=admin["id"])
+    mw = BearerAuthMiddleware(passthrough, token=LEGACY_TOKEN, store=None)
+
+    # No database yet: its tokens are unknown, the shared one is all there is.
+    assert drive(mw, f"Bearer {secret}")[1] == 401
+    scope, status = drive(mw, f"Bearer {LEGACY_TOKEN}")
+    assert status == 200 and scope[SCOPE_KEY].legacy is True
+
+    mw.attach_store(store)
+
+    scope, status = drive(mw, f"Bearer {secret}")
+    assert status == 200
+    assert scope[SCOPE_KEY].legacy is False
+    assert scope[SCOPE_KEY].scopes == frozenset({"read"})
+
+
+def test_a_revoked_token_is_refused_once_the_store_has_arrived(store, admin):
+    """Revocation is the property the shared-token fallback does not have, so
+    it is the one to see working after the hand-over."""
+    row, secret = store.create_token("dashboard", ["read"], created_by=admin["id"])
+    mw = BearerAuthMiddleware(passthrough, token=LEGACY_TOKEN, store=None)
+    mw.attach_store(store)
+    assert drive(mw, f"Bearer {secret}")[1] == 200
+
+    store.revoke_token(row["id"])
+
+    assert drive(mw, f"Bearer {secret}")[1] == 401
