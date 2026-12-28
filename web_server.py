@@ -1963,12 +1963,19 @@ class WebServer:
         # that only drew the stored rows showed a turn in flight as a dead
         # transcript until the next refresh.
         #
-        # Read BEFORE the transcript. If a turn is running at that moment
-        # the page joins it and draws it from its events, whatever the
-        # transcript read then catches. If none is, every turn had finished
-        # writing before the transcript was read. The other order could
-        # answer "nothing running" next to a transcript read before the
-        # answer was written.
+        # Asked on both sides of the transcript read, because a turn can
+        # end or begin while that read is out.
+        #
+        # Before: a turn running then is one the page can join and draw from
+        # its events, whatever the transcript read catches. Asked only after,
+        # a turn that ended in between would be "nothing running" next to a
+        # transcript read before its answer was written.
+        #
+        # After: a turn that began in between has its question in the
+        # transcript already (the page stores it first). Asked only before,
+        # that is "nothing running" next to an unanswered question, and the
+        # page never joins (review on #397). The later answer wins when it
+        # names a turn; the earlier one stands when the turn has gone.
         @self.app.route('/api/chat-sessions/<int:session_id>')
         def get_chat_session(session_id):
             try:
@@ -1976,7 +1983,7 @@ class WebServer:
                 session = self.operator.kb.get_chat_session(session_id)
                 if not session:
                     return jsonify({'error': 'Session not found'}), 404
-                session['active_chat_id'] = active
+                session['active_chat_id'] = _active_chat_id(session_id) or active
                 return jsonify(session)
             except Exception as e:
                 return jsonify({'error': str(e)}), 500

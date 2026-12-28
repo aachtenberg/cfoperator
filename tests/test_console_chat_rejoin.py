@@ -233,6 +233,35 @@ def test_the_turn_is_looked_up_before_the_transcript_is_read():
     assert body["active_chat_id"] == chat_id
 
 
+def test_a_turn_that_begins_while_the_transcript_is_read_is_named():
+    """The other side of the same read. The question is stored, the read
+    starts with no turn running, and /api/chat registers the turn before the
+    read is back. Asked only before the read, the answer is "nothing
+    running" beside an unanswered question."""
+    kb, gate = TranscriptKB(), threading.Event()
+    server, client = _server(_operator(kb, _gated(gate)))
+    kb.append_chat_message(SESSION, "user", "what is the load?")
+    started = []
+
+    def start_the_turn():
+        kb.before_read = None
+        # From its own thread, as a second request is: this one is inside
+        # the session route.
+        asker = threading.Thread(target=lambda: started.append(
+            _post(client, {"message": "what is the load?", "session_id": SESSION})))
+        asker.start()
+        asker.join(5)
+
+    kb.before_read = start_the_turn
+    try:
+        body = client.get(f"/api/chat-sessions/{SESSION}").get_json()
+        assert len(started) == 1, "the turn was not started during the read"
+        assert [m["role"] for m in body["messages"]][:1] == ["user"]
+        assert body["active_chat_id"] == started[0]
+    finally:
+        gate.set()
+
+
 def test_a_stopped_turn_is_not_offered_again():
     """The worker sees a Stop at its next event, which can be a whole model
     call away. Until then the turn is not done and not settled, and the
@@ -449,7 +478,7 @@ if (mode==='confirm'){ EVENTS=[QUESTION]; available=1; }
 // Session 7 as the server would answer it mid-turn. The first turn is
 // finished and its rows carry their own (old) turn id; the second turn's
 // rows so far carry c0ffee.
-const SENDING_MODES=['sendswitch','sendredraw','rereadleft','staleread','staleread2'];
+const SENDING_MODES=['sendswitch','sendredraw','sendredrawlock','sendredrawfail','sendredrawrefused','sendswitchrefused','rereadleft','staleread','staleread2'];
 const running = mode!=='idle' && SENDING_MODES.indexOf(mode)<0;
 const session7={
   id:7, llm:null, active_chat_id: running ? 'c0ffee' : null,
@@ -473,7 +502,7 @@ const timers=[];
 let heldChat=null, heldPoll=null, heldBody=null, heldRead=null;
 // Which read of session 7 is kept on the wire until the test delivers it.
 // It carries what the server knew when it was asked, not when it lands.
-const HOLD_READ={staleread:1, staleread2:1, rereadleft:3}[mode]||0;
+const HOLD_READ={staleread:1, staleread2:1, rereadleft:3, sendredrawlock:3}[mode]||0;
 const ok=body=>Promise.resolve({ok:true, status:200, json:()=>Promise.resolve(JSON.parse(JSON.stringify(body)))});
 function fetch(url, opts){
   url=String(url); opts=opts||{};
@@ -481,6 +510,10 @@ function fetch(url, opts){
   let m;
   if (method==='GET' && url==='/api/chat-sessions/7'){
     out.sessionReads++;
+    if (mode==='sendredrawfail' && out.sessionReads===3){
+      // The page's own catch-up read, and the session route is failing.
+      return Promise.resolve({ok:false, status:500, json:()=>Promise.resolve({error:'db down'})});
+    }
     if (out.sessionReads===HOLD_READ){
       const asOfNow=JSON.parse(JSON.stringify(session7));
       return new Promise(resolve=>{ heldRead=()=>resolve({ok:true, status:200,
@@ -500,6 +533,11 @@ function fetch(url, opts){
     }
     const reply={events:EVENTS.slice(cursor, available), cursor:available, done:available===EVENTS.length};
     const body=()=>Promise.resolve(JSON.parse(JSON.stringify(reply)));
+    if (mode==='midretry' && out.cursors.length<=5) return Promise.reject(new Error('ECONNREFUSED'));
+    if (mode==='midretry' && out.cursors.length===6){
+      // The sixth try of the first loop: one more failure is its last.
+      return new Promise((resolve, reject)=>{ heldPoll=()=>reject(new Error('ECONNREFUSED')); });
+    }
     if (mode==='midflight' && out.cursors.length===1){
       // The first poll's answer is on the wire until the test delivers it.
       return new Promise(resolve=>{ heldPoll=()=>resolve({ok:true, status:200, json:body}); });
@@ -526,12 +564,15 @@ function fetch(url, opts){
       // The redraw in between was answered from a read made before the
       // question's own row was stored, so only now does session 7 hold it.
       const started=()=>{
+        if (mode==='sendredrawrefused' || mode==='sendswitchrefused'){
+          return {ok:true, status:200, json:()=>Promise.resolve({error:'the agent refused'})};
+        }
         if (mode!=='sendswitch'){
           session7.messages.push({role:'user', content:'and the memory?'});
           // staleread2: the server never names the turn (stopped from
           // another view, say), though it is still there to be polled.
           session7.active_chat_id = mode==='staleread2' ? null : 'feed01';
-          available = (mode==='staleread' || mode==='staleread2') ? 2 : EVENTS.length;
+          available = (mode==='staleread' || mode==='staleread2' || mode==='sendredrawlock') ? 2 : EVENTS.length;
         }
         return {ok:true, status:200, json:()=>Promise.resolve({chat_id:'feed01'})};
       };
@@ -581,6 +622,7 @@ function report(){
   out.other=drawn('Another answer.');
   out.stopped=drawn('Stopped.');
   out.lost=drawn('ask again');
+  out.refused=drawn('the agent refused');
   out.question=drawn('what is the load?');
   out.asked=drawn('and the memory?');
   out.history=vm.runInContext('chatHistory.map(m=>m.role)', box);
@@ -612,6 +654,15 @@ function report(){
     if (heldBody) heldBody();
     await settle();
     available=EVENTS.length; await fire();
+  } else if (mode==='midretry'){
+    // The first join's poll fails five times and its sixth try is out
+    // when the session is opened again. Then that sixth try fails too.
+    for (let i=0;i<5;i++) await fire();
+    out.triesBeforeTheSecondJoin=out.cursors.length;
+    box.loadChatSession(7); await settle();
+    if (heldPoll) heldPoll();
+    await settle();
+    available=EVENTS.length; await fire();
   } else if (mode==='leave'){
     box.loadChatSession(8); await settle();
     out.afterLeaving={inFlight:vm.runInContext('inFlightChatId', box),
@@ -628,14 +679,24 @@ function report(){
     const run=card ? card.querySelector('.hc-run') : null;
     if (run && run.on.click) run.on.click({});
     await settle();
-  } else if (mode==='sendswitch' || mode==='sendredraw' || mode==='rereadleft'){
+  } else if (['sendswitch','sendswitchrefused','sendredraw','sendredrawlock','sendredrawfail','sendredrawrefused','rereadleft'].indexOf(mode)>=0){
     byId('message-input').value='and the memory?';
     box.sendMessage(); await settle();
     // While the POST is out the page draws a session: another one, or the
     // one the question was asked in (which does not name the turn yet).
-    box.loadChatSession(mode==='sendswitch' ? 8 : 7); await settle();
+    box.loadChatSession(mode.indexOf('sendswitch')===0 ? 8 : 7); await settle();
     if (heldChat) heldChat();
     await settle();
+    if (mode==='sendredrawlock'){
+      // The page's catch-up read is out. A second Enter, now.
+      out.watchingWhileCatchingUp=vm.runInContext('inFlightChatId', box);
+      byId('message-input').value='a second question';
+      box.sendMessage(); await settle();
+      out.chatPostsWhileCatchingUp=out.posts.filter(p=>p.url==='/api/chat').length;
+      if (heldRead) heldRead();
+      await settle();
+      available=EVENTS.length;
+    }
     if (mode==='rereadleft'){
       // The page is reading session 7 again by itself. Before that lands,
       // the operator opens another session.
@@ -806,8 +867,57 @@ def test_a_read_the_page_made_by_itself_does_not_pull_the_operator_back(tmp_path
     lands the operator opens session 8. Nobody asked to go back to 7."""
     left = _page(tmp_path_factory, "rereadleft")
     assert left["session"] == 8 and left["other"] == 1
-    assert left["cursors"] == [], f"session 7's turn was joined from session 8: {left['cursors']}"
-    assert left["answers"] == 0
+    assert left["answers"] == 0 and left["toolCards"] == 0, "session 7 was drawn over session 8"
+    assert left["inFlight"] is None and not left["busy"]
+
+
+def test_the_send_lock_holds_while_the_page_catches_up(tmp_path_factory):
+    """The page asked, the session was redrawn under the question, and
+    /api/chat has answered. The page's own second read of the session is
+    out. A second Enter in that round trip must find the turn already in
+    flight: with the lock released first and the turn joined only when the
+    read landed, it started a second turn (review on #397)."""
+    held = _page(tmp_path_factory, "sendredrawlock")
+    assert held["watchingWhileCatchingUp"] == "feed01", "nothing held the send lock during the read"
+    assert held["chatPostsWhileCatchingUp"] == 1, "a second turn was started under the first"
+    assert held["answers"] == 1 and held["toolCards"] == 3
+
+
+def test_a_failed_catch_up_read_does_not_lose_the_turn(tmp_path_factory):
+    """Same place, and the second read fails. The chat_id was handed to
+    that read and held nowhere else, so the turn ran unwatched (review on
+    #397). It is joined before the read is made."""
+    failed = _page(tmp_path_factory, "sendredrawfail")
+    assert failed["cursors"][:1] == ["feed01:0"], f"the turn was never watched: {failed['cursors']}"
+    assert failed["answers"] == 1
+    assert failed["inFlight"] is None and failed["sendDisabled"] is False
+
+
+def test_a_refusal_that_arrives_after_a_redraw_is_still_shown(tmp_path_factory):
+    """No turn started, so there is nothing to join, but the operator is
+    still on the session they asked in and has to be told. On another
+    session they are not: that is the sendswitch case, which draws nothing."""
+    refused = _page(tmp_path_factory, "sendredrawrefused")
+    assert refused["refused"] == 1
+    assert refused["cursors"] == []
+    assert refused["inFlight"] is None and not refused["busy"] and refused["sendDisabled"] is False
+
+    elsewhere = _page(tmp_path_factory, "sendswitchrefused")
+    assert elsewhere["session"] == 8 and elsewhere["other"] == 1
+    assert elsewhere["refused"] == 0, "a refusal for session 7's question was drawn into session 8"
+    assert not elsewhere["busy"] and elsewhere["sendDisabled"] is False
+
+
+def test_a_replaced_poll_cannot_count_itself_out(tmp_path_factory):
+    """A poll that keeps failing gives up after five retries and says the
+    turn is lost. A replaced one must not get that far: its last failure
+    lands after the page has joined the same turn again, and the
+    announcement would end the new loop's turn for it (review on #397)."""
+    late = _page(tmp_path_factory, "midretry")
+    assert late["triesBeforeTheSecondJoin"] == 6, late["cursors"]
+    assert late["lost"] == 0, "a replaced poll announced a lost turn"
+    assert late["answers"] == 1 and late["uptimeCards"] == 1
+    assert late["inFlight"] is None
 
 
 def test_a_turn_stopped_from_another_view_says_so(tmp_path_factory):

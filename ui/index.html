@@ -1778,28 +1778,39 @@
         }
 
         // /api/chat answered after the page drew a session again, so the
-        // view that asked is gone. The send lock is always undone: the
-        // button sendMessage disabled, and the busy edge SENDING was
-        // holding. What else happens depends on what was drawn.
+        // view that asked is gone. What happens depends on what was drawn.
         //
-        // Another session: nothing. The turn runs and is written to its own
-        // transcript, and opening that session joins it.
+        // Another session: only the send lock is undone (the button
+        // sendMessage disabled, the busy edge SENDING was holding). The
+        // turn runs and is written to its own transcript, and opening that
+        // session joins it.
         //
         // The same session: the page redrew it under the question. That is
         // the saved session arriving at page load after a fast Enter, or a
         // click on the session already open. The redraw read the session
         // before this turn existed, so it joined nothing, and dropping the
         // chat_id here would leave the turn running with nobody watching:
-        // no spinner, no answer until a refresh. So the session is read
-        // again, now that it names the turn, and joined from that. Not
-        // joinTurn(chatId) on top of what is drawn: that view may lack the
-        // question and may hold rows of this turn already.
+        // no spinner, no answer until a refresh.
+        //
+        // So the turn is joined here and now, and then the session is read
+        // again. Both, in that order. Joined first, because from this line
+        // on the send lock is the turn in flight: reading first left a
+        // round trip in which neither SENDING nor a turn held it and a
+        // second Enter started a second turn, and a read that failed left
+        // the chat_id held nowhere (review on #397). Read again, because
+        // what is drawn came from a read older than the question and may
+        // not show it; that read names the turn and the page joins from it
+        // afresh. If it fails, the first join stands.
         function sendAnsweredAfterRedraw(askedIn, chatId, failure) {
+            const sameSession = !!askedIn && chatSessionId === askedIn;
+            if (sameSession && chatId) {
+                if (inFlightChatId !== chatId) joinTurn(chatId);
+                loadChatSession(askedIn, true);
+                return;
+            }
             document.getElementById('send-button').disabled = false;
             syncBusy();
-            if (!askedIn || chatSessionId !== askedIn) return;
-            if (!chatId) { addMessage('agent', failure, 'error', 'none'); return; }
-            if (inFlightChatId !== chatId) loadChatSession(askedIn, true);
+            if (sameSession) addMessage('agent', failure, 'error', 'none');
         }
 
         // Stop the in-flight chat. The server stops at its next event boundary;
@@ -1906,6 +1917,11 @@
                 });
             })
             .catch(() => {
+                // A replaced loop gives up here, before it can count itself
+                // out: past the retry limit it would declare lost a turn the
+                // page has since joined again, and chatSessionLost cannot
+                // tell, the turn's id being the same (review on #397).
+                if (gen !== POLL_GEN) return;
                 // A genuine transport failure — the pod is mid-restart, the LAN
                 // blinked. Worth retrying, but bounded: an unbounded retry is
                 // the same silent spinner by another route.
