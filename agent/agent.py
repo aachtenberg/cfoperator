@@ -1814,6 +1814,11 @@ _PROBE_TRIGGER = re.compile(_PROBE_CLASS, re.I)
 # match half the cluster. Used by _resolve_pod_from_cluster.
 _WORKLOAD_TOKEN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)+")
 
+# Every name-shaped token in a finding, bare words included ("postgrest"), and
+# each one whole: "cfoperator-mcp" is one token and never also "cfoperator".
+# Used by _workloads_named, which keeps only what the cluster snapshot lists.
+_WORKLOAD_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
 
 class _MetricsLogHandler(logging.Handler):
     """Logging handler that increments LOG_MESSAGES Prometheus counter."""
@@ -9440,6 +9445,18 @@ write a real trigger condition for. Return {{"learnings": []}} if nothing qualif
     _GROUND_TRUTH_KINDS = ('pods', 'deployments', 'daemonsets', 'statefulsets',
                            'cronjobs', 'jobs', 'services', 'ingresses')
 
+    #: The kinds a sweep finding can be "about" (CFOP-890), each with how the
+    #: name of one of its pods ends: deployment-<replicaset>-<pod>,
+    #: cronjob-<scheduled minute>[-<pod>], statefulset-<ordinal>,
+    #: daemonset-<pod>. The ending is only ever cut from a name whose remainder
+    #: the snapshot lists as that kind. A shape alone names nothing (CFOP-126).
+    _WORKLOAD_POD_SUFFIX = {
+        'deployments': re.compile(r'-[a-z0-9]{6,10}-[a-z0-9]{5}$'),
+        'cronjobs': re.compile(r'-\d{7,10}(?:-[a-z0-9]{5})?$'),
+        'statefulsets': re.compile(r'-\d+$'),
+        'daemonsets': re.compile(r'-[a-z0-9]{5}$'),
+    }
+
     def _ground_truth_snapshot(self) -> Optional[Dict[str, Any]]:
         """Pull a cluster snapshot used to disprove obvious false positives.
 
@@ -9453,7 +9470,7 @@ write a real trigger condition for. Return {{"learnings": []}} if nothing qualif
             return None
 
         snapshot: Dict[str, Any] = {'nodes': {}, 'workloads': set(), 'ingresses': set(),
-                                    'kinds_failed': []}
+                                    'controllers': {}, 'kinds_failed': []}
 
         try:
             nodes_result = k8s.get_nodes()
@@ -9478,14 +9495,20 @@ write a real trigger condition for. Return {{"learnings": []}} if nothing qualif
                     f"Ground truth: cannot list {kind}: {reason[0] if reason else 'kubectl failed'}"
                     f" -- findings about {kind} will not be suppressed")
                 continue
+            listed: List[str] = []
             for line in result.get('stdout', '').splitlines():
                 # Lines look like "pod/river-history-ingest-29625252-8ltx8"
                 if '/' in line:
                     resource_name = line.split('/', 1)[1].strip().lower()
                     if resource_name:
+                        listed.append(resource_name)
                         snapshot['workloads'].add(resource_name)
                         if kind == 'ingresses':
                             snapshot['ingresses'].add(resource_name)
+            if kind in self._WORKLOAD_POD_SUFFIX:
+                # -A lists every namespace and -o name prints none of them, so
+                # a name listed twice is two workloads and identifies neither.
+                snapshot['controllers'][kind] = {n for n in listed if listed.count(n) == 1}
 
         snapshot['kinds_failed'] = failed
         logger.info(f"Ground truth: {len(snapshot['workloads'])} workloads across "
@@ -9547,6 +9570,59 @@ write a real trigger condition for. Return {{"learnings": []}} if nothing qualif
             lines.append('Nodes named in the finding, with their Ready condition: '
                          + ', '.join(f'{n}={r}' for n, r in nodes))
         return '\n'.join(lines)
+
+    def _workloads_named(self, text: str, snapshot: Dict[str, Any]) -> set:
+        """The Deployments, StatefulSets, DaemonSets and CronJobs ``text`` names.
+
+        By the controller's own name ("the postgrest pod") or by the name of
+        one of its pods ("postgrest-5678fc88b9-x6r29"), read back to the owner.
+        A token counts only when the snapshot lists the controller: the suffix
+        patterns say where a pod's name would end, never that a word is one.
+        """
+        controllers = snapshot.get('controllers') or {}
+        named = set()
+        for token in set(_WORKLOAD_NAME.findall((text or '').lower())):
+            if len(token) < 4 or token in self._GROUND_TRUTH_STOPWORDS:
+                continue
+            if any(token in names for names in controllers.values()):
+                # "cfoperator-mcp" is itself a Deployment. It is not also a
+                # pod of some "cfoperator", whatever its last five letters.
+                named.add(token)
+                continue
+            for kind, suffix in self._WORKLOAD_POD_SUFFIX.items():
+                owner = suffix.sub('', token)
+                if owner != token and owner in controllers.get(kind, ()):
+                    named.add(owner)
+        return named
+
+    def _tag_workloads(self, findings: List[Dict[str, Any]],
+                       snapshot: Optional[Dict[str, Any]]) -> None:
+        """Mark each finding that is about exactly one workload (CFOP-890).
+
+        Three sweep phases that each notice one crash-looping pod word it three
+        ways, and the verifier rewrites each of them again, so no key made of
+        prose joins them: on 2026-12-27 one sweep posted three alerts about
+        postgrest and three investigations ran back to back. The tag is what
+        _post_findings_to_event_runtime groups on.
+
+        It comes from the snapshot, never from the model, and only when the
+        finding names one workload and no other. Two named is no tag: the
+        finding may be about either, or about what they share, and a wrong
+        merge hides a problem where a missed one costs an investigation
+        (the rule _resolve_pod_from_cluster states). No tag either when a
+        controller kind could not be listed, because "names only one" cannot
+        be said of a partial list.
+        """
+        for finding in findings:
+            finding.pop('workload', None)
+        if not snapshot:
+            return
+        if set(snapshot.get('kinds_failed') or ()) & set(self._WORKLOAD_POD_SUFFIX):
+            return
+        for finding in findings:
+            named = self._workloads_named(str(finding.get('finding') or ''), snapshot)
+            if len(named) == 1:
+                finding['workload'] = next(iter(named))
 
     def _match_workload_in_text(self, text: str,
                                 snapshot: Dict[str, Any]) -> Optional[Tuple[str, str]]:
@@ -9806,6 +9882,15 @@ Only return the JSON array, no other text."""
                     if f['finding'] not in verified_texts:
                         logger.info(f"Judge filtered: {f['finding'][:150]}")
 
+            # Tagged here, after the verdicts and never before them: a
+            # finding merged into another before verification would be
+            # dropped with it if the verifier disproved the other (CFOP-890).
+            # In its own guard, so a tagging fault costs the merge and not
+            # the verification above.
+            try:
+                self._tag_workloads(verified, snapshot)
+            except Exception as e:
+                logger.warning(f"Could not tag findings with their workload; they post unmerged: {e}")
             return verified
 
         except Exception as e:
@@ -9930,8 +10015,13 @@ Only return the JSON array, no other text."""
     def _post_findings_to_event_runtime(self, findings: List[Dict[str, Any]]) -> Optional[Forwarded]:
         """Post sweep findings as alerts to the event runtime if configured.
 
+        One alert per finding, except that the findings one sweep made about
+        one workload go as one alert (CFOP-890): each alert that triage sends
+        on becomes an investigation of its own, and three about one pod are
+        the same investigation three times.
+
         Returns None when no runtime is configured, else how many of the
-        findings that were not dismissed it accepted.
+        alerts built from the findings that were not dismissed it accepted.
         """
         client = EventRuntimeClient.from_env()
         if client is None:
@@ -9942,7 +10032,10 @@ Only return the JSON array, no other text."""
             dismissed = self.kb._kb.get_dismissed_finding_keys()
         except Exception:
             dismissed = set()
-        payloads = []
+        # Grouped after the dismissal check, so a dismissed finding cannot
+        # take along one the operator never dismissed.
+        groups: List[List[Dict[str, Any]]] = []
+        by_workload: Dict[str, List[Dict[str, Any]]] = {}
         for finding in findings:
             summary_text = str(finding.get("finding") or finding.get("summary") or "").strip()
             fid = finding.get("id") or hashlib.md5(
@@ -9970,8 +10063,43 @@ Only return the JSON array, no other text."""
                     "sweep_source": finding.get("source"),
                 },
             }
-            payloads.append(payload)
+            # Set by _tag_workloads from the cluster snapshot, or absent.
+            workload = finding.get("workload")
+            group = by_workload.get(workload) if workload else None
+            if group is None:
+                group = []
+                groups.append(group)
+                if workload:
+                    payload["details"]["workload"] = workload
+                    by_workload[workload] = group
+            group.append(payload)
+        for workload, group in by_workload.items():
+            if len(group) > 1:
+                logger.info(f"Sweep: {len(group)} findings about {workload} go to the event "
+                            f"runtime as one alert")
+        payloads = [self._one_sweep_alert(group) for group in groups]
         return self._forward_to_event_runtime(client, "finding", payloads)
+
+    @staticmethod
+    def _one_sweep_alert(group: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """The one alert for what a sweep found about one workload (CFOP-890).
+
+        The most severe finding is the alert, the first of them on a tie.
+        What the others said rides in ``details.also_reported``, put first:
+        the investigation prompt shows 500 characters of details, and a
+        second observation is worth more of them than the sweep's own guess
+        at a remedy.
+        """
+        if len(group) == 1:
+            return group[0]
+        rank = {"info": 0, "warning": 1, "critical": 2}
+        lead = max(group, key=lambda p: rank[p["severity"]])
+        others = [p for p in group if p is not lead]
+        lead["details"] = {
+            "also_reported": [p["summary"][:240] for p in others],
+            **lead["details"],
+        }
+        return lead
 
     def _post_resolutions_to_event_runtime(self, resolved: List[Dict[str, Any]]) -> Optional[Forwarded]:
         """Post 'finding cleared' notifications to the event runtime.
