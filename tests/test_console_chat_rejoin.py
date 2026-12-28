@@ -449,7 +449,8 @@ if (mode==='confirm'){ EVENTS=[QUESTION]; available=1; }
 // Session 7 as the server would answer it mid-turn. The first turn is
 // finished and its rows carry their own (old) turn id; the second turn's
 // rows so far carry c0ffee.
-const running = mode!=='idle' && mode!=='sendswitch';
+const SENDING_MODES=['sendswitch','sendredraw','rereadleft','staleread','staleread2'];
+const running = mode!=='idle' && SENDING_MODES.indexOf(mode)<0;
 const session7={
   id:7, llm:null, active_chat_id: running ? 'c0ffee' : null,
   messages:[
@@ -469,13 +470,24 @@ const session8={id:8, llm:null, active_chat_id:null, messages:[
 
 const out={cursors:[], posts:[], atFirstPoll:null, sessionReads:0};
 const timers=[];
-let heldChat=null, heldPoll=null;
+let heldChat=null, heldPoll=null, heldBody=null, heldRead=null;
+// Which read of session 7 is kept on the wire until the test delivers it.
+// It carries what the server knew when it was asked, not when it lands.
+const HOLD_READ={staleread:1, staleread2:1, rereadleft:3}[mode]||0;
 const ok=body=>Promise.resolve({ok:true, status:200, json:()=>Promise.resolve(JSON.parse(JSON.stringify(body)))});
 function fetch(url, opts){
   url=String(url); opts=opts||{};
   const method=(opts.method||'GET').toUpperCase();
   let m;
-  if (method==='GET' && url==='/api/chat-sessions/7'){ out.sessionReads++; return ok(session7); }
+  if (method==='GET' && url==='/api/chat-sessions/7'){
+    out.sessionReads++;
+    if (out.sessionReads===HOLD_READ){
+      const asOfNow=JSON.parse(JSON.stringify(session7));
+      return new Promise(resolve=>{ heldRead=()=>resolve({ok:true, status:200,
+        json:()=>Promise.resolve(asOfNow)}); });
+    }
+    return ok(session7);
+  }
   if (method==='GET' && url==='/api/chat-sessions/8') return ok(session8);
   if (method==='GET' && url.indexOf('/api/chat-sessions?')===0) return ok({sessions:[]});
   if ((m=url.match(/^\/api\/chat\/events\/([0-9a-f]+)\?cursor=(\d+)$/))){
@@ -487,10 +499,20 @@ function fetch(url, opts){
         thinking:byId('thinking').classList.contains('active')};
     }
     const reply={events:EVENTS.slice(cursor, available), cursor:available, done:available===EVENTS.length};
+    const body=()=>Promise.resolve(JSON.parse(JSON.stringify(reply)));
     if (mode==='midflight' && out.cursors.length===1){
       // The first poll's answer is on the wire until the test delivers it.
-      return new Promise(resolve=>{ heldPoll=()=>resolve({ok:true, status:200,
-        json:()=>Promise.resolve(JSON.parse(JSON.stringify(reply)))}); });
+      return new Promise(resolve=>{ heldPoll=()=>resolve({ok:true, status:200, json:body}); });
+    }
+    if (mode==='midflight404' && out.cursors.length===1){
+      // The same, and what arrives is the server no longer knowing the turn.
+      return new Promise(resolve=>{ heldPoll=()=>resolve({ok:false, status:404,
+        json:()=>Promise.resolve({error:'Unknown chat_id'})}); });
+    }
+    if (mode==='midbody' && out.cursors.length===1){
+      // The headers are in; the body is still being read.
+      return Promise.resolve({ok:true, status:200,
+        json:()=>new Promise(resolve=>{ heldBody=()=>resolve(JSON.parse(JSON.stringify(reply))); })});
     }
     return ok(reply);
   }
@@ -498,10 +520,23 @@ function fetch(url, opts){
     out.posts.push({url, body:opts.body?JSON.parse(opts.body):null});
     if (url==='/api/chat-sessions') return ok({id:9, llm:null});
     if (url==='/api/chat'){
-      // Held until the test lets it go: the window in which the operator
-      // can open another session while the POST is out.
-      return new Promise(resolve=>{ heldChat=()=>resolve({ok:true, status:200,
-        json:()=>Promise.resolve({chat_id:'feed01'})}); });
+      // Held until the test lets it go: the window in which the page can
+      // draw a session while the POST is out. From then on the server
+      // knows the turn, and session 7 names it.
+      // The redraw in between was answered from a read made before the
+      // question's own row was stored, so only now does session 7 hold it.
+      const started=()=>{
+        if (mode!=='sendswitch'){
+          session7.messages.push({role:'user', content:'and the memory?'});
+          // staleread2: the server never names the turn (stopped from
+          // another view, say), though it is still there to be polled.
+          session7.active_chat_id = mode==='staleread2' ? null : 'feed01';
+          available = (mode==='staleread' || mode==='staleread2') ? 2 : EVENTS.length;
+        }
+        return {ok:true, status:200, json:()=>Promise.resolve({chat_id:'feed01'})};
+      };
+      if (mode==='staleread' || mode==='staleread2') return Promise.resolve(started());
+      return new Promise(resolve=>{ heldChat=()=>resolve(started()); });
     }
     return ok({status:'approved', by:'a'});
   }
@@ -545,7 +580,9 @@ function report(){
   out.older=drawn('Older answer.');
   out.other=drawn('Another answer.');
   out.stopped=drawn('Stopped.');
+  out.lost=drawn('ask again');
   out.question=drawn('what is the load?');
+  out.asked=drawn('and the memory?');
   out.history=vm.runInContext('chatHistory.map(m=>m.role)', box);
   out.inFlight=vm.runInContext('inFlightChatId', box);
   out.busy=vm.runInContext('chatBusy()', box);
@@ -567,11 +604,12 @@ function report(){
     // is still waiting. Then both waiting re-polls fire.
     box.loadChatSession(7); await settle();
     available=EVENTS.length; await fire();
-  } else if (mode==='midflight'){
+  } else if (mode==='midflight' || mode==='midflight404' || mode==='midbody'){
     // The same session opened a second time while the first join's poll
     // is still out. Its answer lands after the second join has drawn.
     box.loadChatSession(7); await settle();
     if (heldPoll) heldPoll();
+    if (heldBody) heldBody();
     await settle();
     available=EVENTS.length; await fire();
   } else if (mode==='leave'){
@@ -590,12 +628,33 @@ function report(){
     const run=card ? card.querySelector('.hc-run') : null;
     if (run && run.on.click) run.on.click({});
     await settle();
-  } else if (mode==='sendswitch'){
+  } else if (mode==='sendswitch' || mode==='sendredraw' || mode==='rereadleft'){
     byId('message-input').value='and the memory?';
     box.sendMessage(); await settle();
-    box.loadChatSession(8); await settle();
+    // While the POST is out the page draws a session: another one, or the
+    // one the question was asked in (which does not name the turn yet).
+    box.loadChatSession(mode==='sendswitch' ? 8 : 7); await settle();
     if (heldChat) heldChat();
-    await settle(); await fire();
+    await settle();
+    if (mode==='rereadleft'){
+      // The page is reading session 7 again by itself. Before that lands,
+      // the operator opens another session.
+      box.loadChatSession(8); await settle();
+      if (heldRead) heldRead();
+      await settle();
+    }
+    await fire();
+  } else if (mode==='staleread' || mode==='staleread2'){
+    // Page load: the saved session's read is still out when Enter is
+    // pressed. The turn starts and is being watched when that read lands,
+    // saying what was true before the question.
+    byId('message-input').value='and the memory?';
+    box.sendMessage(); await settle();
+    out.watchingBeforeTheReadLands=vm.runInContext('inFlightChatId', box);
+    if (heldRead) heldRead();
+    await settle();
+    out.watchingAfterTheReadLands=vm.runInContext('inFlightChatId', box);
+    available=EVENTS.length; await fire();
   }
   report();
 })().catch(e=>{ console.error(e && e.stack || e); process.exit(1); });
@@ -687,6 +746,25 @@ def test_a_poll_answered_after_the_page_joined_again_is_not_drawn(tmp_path_facto
     assert late["inFlight"] is None and not late["thinking"]
 
 
+def test_a_body_read_after_the_page_joined_again_is_not_drawn(tmp_path_factory):
+    """Narrower still: the replaced poll's headers arrived before the second
+    join and its body after. Checking which join a poll belongs to when the
+    headers arrive is not enough (review on #397)."""
+    late = _page(tmp_path_factory, "midbody")
+    assert late["uptimeCards"] == 1, (
+        f"a replaced poll's events were drawn: {late['uptimeCards']} tool cards")
+    assert late["answers"] == 1
+
+
+def test_a_replaced_poll_cannot_declare_the_turn_lost(tmp_path_factory):
+    """A 404 on a poll means the turn is gone, and the page says so and
+    gives the composer back. From a replaced poll it means nothing: the
+    page has joined again and that loop is the one to believe."""
+    late = _page(tmp_path_factory, "midflight404")
+    assert late["lost"] == 0, "a replaced poll announced a lost turn"
+    assert late["answers"] == 1 and late["uptimeCards"] == 1
+
+
 @pytest.mark.parametrize("mode", ["leave", "newchat"])
 def test_leaving_the_session_lets_go_of_its_turn(tmp_path_factory, mode):
     """The turn belongs to the session it was asked in. Another session, or
@@ -699,6 +777,37 @@ def test_leaving_the_session_lets_go_of_its_turn(tmp_path_factory, mode):
     if mode == "leave":
         assert left["afterLeaving"] == {"inFlight": None, "stop": False, "thinking": False}
         assert left["other"] == 1 and left["session"] == 8
+
+
+@pytest.mark.parametrize("mode", ["staleread", "staleread2"])
+def test_an_older_read_cannot_drop_the_turn_the_page_is_watching(tmp_path_factory, mode):
+    """Found with a slow session read in a real browser. The saved session
+    is asked for at page load; Enter is pressed before it arrives; the turn
+    starts and is drawn live; then the read lands, made before the turn
+    existed, naming none. Believed, it made the page let go of a running
+    turn, which is this issue's bug again.
+
+    The session is read once more. In the ordinary case that read names the
+    turn. In the other (staleread2: the server still names none, as for a
+    turn stopped from another view) the page watches it to its end anyway,
+    and does not go on reading."""
+    late = _page(tmp_path_factory, mode)
+    assert late["watchingBeforeTheReadLands"] == "feed01"
+    assert late["watchingAfterTheReadLands"] == "feed01", "the older read made the page let go of its turn"
+    assert late["answers"] == 1, f"the answer was drawn {late['answers']} times"
+    assert late["toolCards"] == 3, f"{late['toolCards']} tool cards"
+    assert late["asked"] == 1, f"the question is on the page {late['asked']} times"
+    assert late["sessionReads"] == 2, f"the session was read {late['sessionReads']} times"
+    assert late["inFlight"] is None and not late["busy"]
+
+
+def test_a_read_the_page_made_by_itself_does_not_pull_the_operator_back(tmp_path_factory):
+    """The page reads session 7 again to catch up with a turn. Before that
+    lands the operator opens session 8. Nobody asked to go back to 7."""
+    left = _page(tmp_path_factory, "rereadleft")
+    assert left["session"] == 8 and left["other"] == 1
+    assert left["cursors"] == [], f"session 7's turn was joined from session 8: {left['cursors']}"
+    assert left["answers"] == 0
 
 
 def test_a_turn_stopped_from_another_view_says_so(tmp_path_factory):
@@ -732,3 +841,25 @@ def test_a_question_asked_just_before_leaving_is_not_drawn_in_the_next_session(t
     assert sent["inFlight"] is None and not sent["busy"]
     assert sent["session"] == 8
     assert sent["sendDisabled"] is False, "Send was disabled for the question and never given back"
+
+
+def test_a_question_asked_while_its_own_session_is_being_drawn_is_still_answered(tmp_path_factory):
+    """The page draws the session the question was asked in while /api/chat
+    is out: the saved session arriving at page load after a fast Enter, or a
+    click on the session already open. That read was made before the turn
+    existed, so it joined nothing. Treating it as the operator leaving threw
+    the chat_id away and left the turn running unwatched, which is the bug
+    this issue is about, by another door (review on #397)."""
+    sent = _page(tmp_path_factory, "sendredraw")
+    assert sent["cursors"][:1] == ["feed01:0"], (
+        f"the turn was started and never watched: {sent['cursors']}")
+    assert sent["answers"] == 1, f"the answer was drawn {sent['answers']} times"
+    # Two stored tool rows from the session's earlier turns (the rows marked
+    # c0ffee are a finished turn here), and the new turn's one, once.
+    assert sent["toolCards"] == 3, f"{sent['toolCards']} tool cards"
+    assert sent["inFlight"] is None and not sent["busy"] and sent["sendDisabled"] is False
+    assert sent["session"] == 7
+    # The redraw wiped the question, from a read that predates it. Joining
+    # on top of that view would answer a question the page no longer shows;
+    # the session is read again, and the question comes back with it.
+    assert sent["asked"] == 1, f"the question is on the page {sent['asked']} times"

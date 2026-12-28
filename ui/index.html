@@ -1301,10 +1301,17 @@
             }).catch(() => {});
         }
 
-        function loadChatSession(id) {
+        // again: the page is reading the session a second time by itself,
+        // to catch up with a turn (see showChatSession and
+        // sendAnsweredAfterRedraw). Nobody clicked, so the answer is only
+        // used if the page is still on that session: the operator may have
+        // opened another while the read was out, and must not be pulled
+        // back.
+        function loadChatSession(id, again) {
             fetch(`/api/chat-sessions/${id}`).then(r => r.json()).then(data => {
                 if (data.error) return;
-                showChatSession(data);
+                if (again && chatSessionId !== data.id) return;
+                showChatSession(data, again);
             }).catch(() => {});
         }
 
@@ -1324,9 +1331,25 @@
         // So its stored rows are left out here, or each would be drawn
         // twice. They are told apart by the chat_id the worker writes on
         // them, not by position: the transcript grows while this runs.
-        function showChatSession(data) {
-            const joining = (typeof data.active_chat_id === 'string' && data.active_chat_id)
+        function showChatSession(data, again) {
+            let joining = (typeof data.active_chat_id === 'string' && data.active_chat_id)
                 ? data.active_chat_id : null;
+            if (!joining && inFlightChatId && chatSessionId === data.id) {
+                // This read names no turn, and the page is watching one in
+                // this very session. The read is the older of the two: it
+                // was made before the turn existed (the saved session
+                // arriving at page load, after a fast Enter), or the turn
+                // was stopped from another view and its worker has not
+                // noticed. Believing it would drop a turn that is running,
+                // with nobody left watching: no answer until a refresh.
+                //
+                // So the session is read once more, which names the turn
+                // and holds the question that started it. If that read
+                // names none either, the turn is drawn from its events
+                // anyway; they end it properly whichever way it went.
+                if (!again) { loadChatSession(data.id, true); return; }
+                joining = inFlightChatId;
+            }
             // Whatever turn this page was showing belongs to the session it
             // is leaving. It keeps running and keeps writing to its own
             // transcript; opening that session again joins it.
@@ -1709,12 +1732,14 @@
             if (chatSessionId) payload.session_id = chatSessionId;
             // mode: 'verify' is a hand-off turn — the agent withholds mutating tools.
             if (opts && opts.mode) payload.mode = opts.mode;
-            // What the page is showing as the turn is asked. If it has
-            // moved to another session by the time /api/chat answers, the
-            // turn is not drawn here (CFOP-889). Not the session id: that
-            // can arrive while the POST is out, when a question beats the
-            // session's own creation.
+            // What the page is showing as the turn is asked (CFOP-889). If
+            // it has drawn a session again by the time /api/chat answers,
+            // the answer is not for the view that asked: see
+            // sendAnsweredAfterRedraw. The view, not the session id alone:
+            // the id can arrive while the POST is out, when a question
+            // beats the session's own creation.
             const askedAt = POLL_GEN;
+            const askedIn = chatSessionId;
 
             // User row first, then the turn. The worker persists tool calls
             // the moment they happen; posting the chat before this resolves
@@ -1728,10 +1753,7 @@
             .then(data => {
                 SENDING = false;
                 if (askedAt !== POLL_GEN) {
-                    // The operator opened another session while the POST
-                    // was out. The turn runs and is written to its own
-                    // transcript; opening that session joins it.
-                    sendSettledElsewhere();
+                    sendAnsweredAfterRedraw(askedIn, data.chat_id, data.error || 'Unknown error');
                     return;
                 }
                 if (data.chat_id) {
@@ -1745,19 +1767,39 @@
             })
             .catch(err => {
                 SENDING = false;
-                if (askedAt !== POLL_GEN) { sendSettledElsewhere(); return; }
+                if (askedAt !== POLL_GEN) {
+                    sendAnsweredAfterRedraw(askedIn, null, `Error: ${err.message}`);
+                    return;
+                }
                 document.getElementById('thinking').classList.remove('active');
                 addMessage('agent', `Error: ${err.message}`, 'error', 'none');
                 setChatInFlight(null);
             });
         }
 
-        // /api/chat answered for a view the page has left. Only the send
-        // lock is this view's to undo: the button sendMessage disabled, and
-        // the busy edge SENDING was holding.
-        function sendSettledElsewhere() {
+        // /api/chat answered after the page drew a session again, so the
+        // view that asked is gone. The send lock is always undone: the
+        // button sendMessage disabled, and the busy edge SENDING was
+        // holding. What else happens depends on what was drawn.
+        //
+        // Another session: nothing. The turn runs and is written to its own
+        // transcript, and opening that session joins it.
+        //
+        // The same session: the page redrew it under the question. That is
+        // the saved session arriving at page load after a fast Enter, or a
+        // click on the session already open. The redraw read the session
+        // before this turn existed, so it joined nothing, and dropping the
+        // chat_id here would leave the turn running with nobody watching:
+        // no spinner, no answer until a refresh. So the session is read
+        // again, now that it names the turn, and joined from that. Not
+        // joinTurn(chatId) on top of what is drawn: that view may lack the
+        // question and may hold rows of this turn already.
+        function sendAnsweredAfterRedraw(askedIn, chatId, failure) {
             document.getElementById('send-button').disabled = false;
             syncBusy();
+            if (!askedIn || chatSessionId !== askedIn) return;
+            if (!chatId) { addMessage('agent', failure, 'error', 'none'); return; }
+            if (inFlightChatId !== chatId) loadChatSession(askedIn, true);
         }
 
         // Stop the in-flight chat. The server stops at its next event boundary;
@@ -1829,9 +1871,10 @@
                 // merge to main (strategy: Recreate), which drops the turn in
                 // flight and 404s this endpoint from then on; the same 404
                 // arrives on the ordinary cleanup of a chat that finished
-                // more than five minutes ago. fetch does not reject on 404 and the body is still
-                // JSON, so reading it straight left `done` undefined and this
-                // function re-polling a dead id every second, forever.
+                // more than five minutes ago. fetch does not reject on 404
+                // and the body is still JSON, so reading it straight left
+                // `done` undefined and this function re-polling a dead id
+                // every second, forever.
                 if (!r.ok) { chatSessionLost(chatId, `HTTP ${r.status}`); return; }
                 // Handled inside this branch rather than by returning a
                 // sentinel to a second .then: any sentinel is a value the
@@ -1840,6 +1883,10 @@
                 // handled" and left the spinner up forever — the same bug in
                 // a narrower window.
                 return r.json().then(data => {
+                    // Again: the body is read after the headers, and the page
+                    // can join in between. The turn-id test below cannot tell,
+                    // once the page has joined this same turn a second time.
+                    if (gen !== POLL_GEN) return;
                     // Not an events payload at all — an error body, a `null`,
                     // a proxy's idea of a response. Ending here rather than
                     // reading a missing `done` as "keep going".
