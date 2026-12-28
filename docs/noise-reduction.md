@@ -133,6 +133,21 @@ here — power-outage aftermath, SD flakiness).
   the critical window is `CFOP_EVENT_RUNTIME_RECURRENCE_CRITICAL_SECONDS`
   (default 1800). Dismissed findings (`acknowledged`/`false_positive`) never
   reach this policy: the agent skips them at post time (Tier 3 below).
+  "Identical" is literal for a sweep finding. It carries no fingerprint of its
+  own, so the fingerprint is a hash that includes the finding's wording, and a
+  finding the model words differently on the next sweep is a new one to this
+  policy and to the cooldown (CFOP-890 records the measurement).
+- **One alert per workload per sweep (CFOP-890): shipped.** Sweep phases
+  overlap, and three of them noticing one crash-looping pod used to post three
+  alerts and start three investigations. After verification, a finding that
+  names exactly one Deployment, StatefulSet, DaemonSet or CronJob (by its name
+  or by one of its pods' names, checked against the cluster snapshot) is tagged
+  with it, and `_post_findings_to_event_runtime` posts one alert per tagged
+  workload: the most severe finding, with the others under
+  `details.also_reported`. A finding that names two workloads, or none, is
+  posted on its own as before. So is everything when a controller kind cannot
+  be listed. It joins findings within one sweep only. The same workload on the
+  next sweep is still a new alert.
 - **Tier 3 (learn known noise): shipped (deterministic form).** Dismissals
   (`acknowledged`/`false_positive`) now generalize at the *pattern* level via a
   count-insensitive signature (`normalize_finding_signature`: digits→N) — so
