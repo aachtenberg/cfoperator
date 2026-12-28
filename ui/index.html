@@ -1304,53 +1304,81 @@
         function loadChatSession(id) {
             fetch(`/api/chat-sessions/${id}`).then(r => r.json()).then(data => {
                 if (data.error) return;
-                // Clear current chat
-                chatHistory = [];
-                const container = document.getElementById('chat-container');
-                container.innerHTML = '';
-                chatSessionId = data.id;
-                setChatLlm(data.llm || null);  // a reopened session keeps its seat
-                localStorage.setItem('cfoperator_chat_session', chatSessionId);
+                showChatSession(data);
+            }).catch(() => {});
+        }
 
-                // Replay messages. Tool rows are drawn the way the live view
-                // drew them, and kept out of chatHistory: that array is
-                // re-sent to the model, and a tool row is not a turn.
-                currentToolLog = null;
-                currentToolCard = null;
-                toolCallCount = 0;
-                // The totals and the footer are rebuilt from what each
-                // stored reply says it cost (CFOP-718). What the session
-                // was attached to is not stored, so the box's edge is bare.
-                resetTurnStats();
-                setBoxTitle('');
-                for (const msg of (data.messages || [])) {
-                    if (msg.role === 'tool_call') {
-                        addToolCall(msg.tool || '', msg.args != null ? msg.args : msg.content);
-                    } else if (msg.role === 'tool_result') {
-                        addToolResult(msg.tool || '', msg.result != null ? msg.result : msg.content);
-                    } else if (msg.stopped) {
-                        // A cancelled turn. The live Stop button draws this
-                        // and does not put it in chatHistory; reload matches.
-                        currentToolLog = null; currentToolCard = null; toolCallCount = 0;
-                        addMessage('agent', msg.content || 'Stopped.', 'error', 'none');
-                    } else if (msg.role === 'error') {
-                        currentToolLog = null; currentToolCard = null; toolCallCount = 0;
-                        addMessage('agent', 'Error: ' + (msg.content || ''), 'error', 'none');
+        // Draw a session as the server answered it, and join its turn if
+        // one is still running (CFOP-889).
+        //
+        // This page is loaded afresh far more often than it looks: the Ask
+        // panel's full-page link, a reload, and every rail click with the
+        // panel open (the panel is this page in a frame, given its address
+        // again on the next page). Each of those used to draw the stored
+        // rows and stop, so a turn in flight was a dead transcript until
+        // the operator refreshed after it had finished.
+        //
+        // The running turn is drawn from its events, from the first one, by
+        // the code that draws a turn live: the tool rows, a host-write
+        // question that can still be answered, the answer and what it cost.
+        // So its stored rows are left out here, or each would be drawn
+        // twice. They are told apart by the chat_id the worker writes on
+        // them, not by position: the transcript grows while this runs.
+        function showChatSession(data) {
+            const joining = (typeof data.active_chat_id === 'string' && data.active_chat_id)
+                ? data.active_chat_id : null;
+            // Whatever turn this page was showing belongs to the session it
+            // is leaving. It keeps running and keeps writing to its own
+            // transcript; opening that session again joins it.
+            letGoOfTurn();
+            // Clear current chat
+            chatHistory = [];
+            const container = document.getElementById('chat-container');
+            container.innerHTML = '';
+            chatSessionId = data.id;
+            setChatLlm(data.llm || null);  // a reopened session keeps its seat
+            localStorage.setItem('cfoperator_chat_session', chatSessionId);
+
+            // Replay messages. Tool rows are drawn the way the live view
+            // drew them, and kept out of chatHistory: that array is
+            // re-sent to the model, and a tool row is not a turn.
+            currentToolLog = null;
+            currentToolCard = null;
+            toolCallCount = 0;
+            // The totals and the footer are rebuilt from what each
+            // stored reply says it cost (CFOP-718). What the session
+            // was attached to is not stored, so the box's edge is bare.
+            resetTurnStats();
+            setBoxTitle('');
+            for (const msg of (data.messages || [])) {
+                if (joining && msg.chat_id === joining) continue;
+                if (msg.role === 'tool_call') {
+                    addToolCall(msg.tool || '', msg.args != null ? msg.args : msg.content);
+                } else if (msg.role === 'tool_result') {
+                    addToolResult(msg.tool || '', msg.result != null ? msg.result : msg.content);
+                } else if (msg.stopped) {
+                    // A cancelled turn. The live Stop button draws this
+                    // and does not put it in chatHistory; reload matches.
+                    currentToolLog = null; currentToolCard = null; toolCallCount = 0;
+                    addMessage('agent', msg.content || 'Stopped.', 'error', 'none');
+                } else if (msg.role === 'error') {
+                    currentToolLog = null; currentToolCard = null; toolCallCount = 0;
+                    addMessage('agent', 'Error: ' + (msg.content || ''), 'error', 'none');
+                } else {
+                    currentToolLog = null; currentToolCard = null; toolCallCount = 0;
+                    chatHistory.push({role: msg.role, content: msg.content});
+                    if (msg.role === 'assistant') {
+                        const stats = turnStats(msg);
+                        addMessage('agent', msg.content, msg.backend, msg.model, stats);
+                        if (!turnFailed(msg.backend)) recordTurn(stats);
                     } else {
-                        currentToolLog = null; currentToolCard = null; toolCallCount = 0;
-                        chatHistory.push({role: msg.role, content: msg.content});
-                        if (msg.role === 'assistant') {
-                            const stats = turnStats(msg);
-                            addMessage('agent', msg.content, msg.backend, msg.model, stats);
-                            if (!turnFailed(msg.backend)) recordTurn(stats);
-                        } else {
-                            addMessage(msg.role, msg.content, msg.backend, msg.model);
-                        }
+                        addMessage(msg.role, msg.content, msg.backend, msg.model);
                     }
                 }
-                renderSessionStats();
-                highlightActiveSession();
-            }).catch(() => {});
+            }
+            renderSessionStats();
+            highlightActiveSession();
+            if (joining) joinTurn(joining);
         }
 
         function loadChatSessions() {
@@ -1376,6 +1404,9 @@
         }
 
         function startNewChat() {
+            // The turn in flight, if any, stays with the session it was
+            // asked in (CFOP-889).
+            letGoOfTurn();
             chatHistory = [];
             chatSessionId = null;
             // The old session's seat goes with it (CFOP-417, Bugbot on #347):
@@ -1678,6 +1709,12 @@
             if (chatSessionId) payload.session_id = chatSessionId;
             // mode: 'verify' is a hand-off turn — the agent withholds mutating tools.
             if (opts && opts.mode) payload.mode = opts.mode;
+            // What the page is showing as the turn is asked. If it has
+            // moved to another session by the time /api/chat answers, the
+            // turn is not drawn here (CFOP-889). Not the session id: that
+            // can arrive while the POST is out, when a question beats the
+            // session's own creation.
+            const askedAt = POLL_GEN;
 
             // User row first, then the turn. The worker persists tool calls
             // the moment they happen; posting the chat before this resolves
@@ -1690,6 +1727,13 @@
             .then(r => r.json())
             .then(data => {
                 SENDING = false;
+                if (askedAt !== POLL_GEN) {
+                    // The operator opened another session while the POST
+                    // was out. The turn runs and is written to its own
+                    // transcript; opening that session joins it.
+                    sendSettledElsewhere();
+                    return;
+                }
                 if (data.chat_id) {
                     setChatInFlight(data.chat_id);
                     pollChatEvents(data.chat_id, 0);
@@ -1701,10 +1745,19 @@
             })
             .catch(err => {
                 SENDING = false;
+                if (askedAt !== POLL_GEN) { sendSettledElsewhere(); return; }
                 document.getElementById('thinking').classList.remove('active');
                 addMessage('agent', `Error: ${err.message}`, 'error', 'none');
                 setChatInFlight(null);
             });
+        }
+
+        // /api/chat answered for a view the page has left. Only the send
+        // lock is this view's to undo: the button sendMessage disabled, and
+        // the busy edge SENDING was holding.
+        function sendSettledElsewhere() {
+            document.getElementById('send-button').disabled = false;
+            syncBusy();
         }
 
         // Stop the in-flight chat. The server stops at its next event boundary;
@@ -1739,15 +1792,44 @@
             setChatInFlight(null);
         }
 
-        function pollChatEvents(chatId, cursor, retries) {
+        // Which poll loop draws (CFOP-889). A page can join a turn it did
+        // not start, so one chat_id can be asked for twice: open a session
+        // mid-turn, open another, come back. Joining and letting go both
+        // move this on, and a loop from before stops where it is. Without
+        // it the turn is drawn once per loop.
+        let POLL_GEN = 0;
+
+        // Stop showing the turn in flight, without stopping the turn.
+        function letGoOfTurn() {
+            POLL_GEN++;
+            document.getElementById('thinking').classList.remove('active');
+            currentToolLog = null; currentToolCard = null; toolCallCount = 0;
+            if (inFlightChatId) setChatInFlight(null);
+        }
+
+        // Show a turn this page did not start, from its first event.
+        function joinTurn(chatId) {
+            POLL_GEN++;
+            currentToolLog = null; currentToolCard = null; toolCallCount = 0;
+            setChatInFlight(chatId);
+            document.getElementById('thinking').classList.add('active');
+            const container = document.getElementById('chat-container');
+            container.scrollTop = container.scrollHeight;
+            pollChatEvents(chatId, 0);
+        }
+
+        function pollChatEvents(chatId, cursor, retries, gen) {
+            if (gen === undefined) gen = POLL_GEN;
+            if (gen !== POLL_GEN) return;   // replaced while it waited
             fetch(`/api/chat/events/${chatId}?cursor=${cursor}`)
             .then(r => {
+                if (gen !== POLL_GEN) return;   // replaced while the request was out
                 // A chat_id the server no longer knows is the end of the road,
                 // not a reason to keep asking. The agent is replaced on every
                 // merge to main (strategy: Recreate), which drops the turn in
                 // flight and 404s this endpoint from then on; the same 404
-                // arrives on the ordinary five-minute cleanup of a finished
-                // chat. fetch does not reject on 404 and the body is still
+                // arrives on the ordinary cleanup of a chat that finished
+                // more than five minutes ago. fetch does not reject on 404 and the body is still
                 // JSON, so reading it straight left `done` undefined and this
                 // function re-polling a dead id every second, forever.
                 if (!r.ok) { chatSessionLost(chatId, `HTTP ${r.status}`); return; }
@@ -1773,7 +1855,7 @@
                         for (const evt of (data.events || [])) handleChatEvent(evt);
                     }
                     const next = (typeof data.cursor === 'number') ? data.cursor : cursor;
-                    if (!data.done) setTimeout(() => pollChatEvents(chatId, next, 0), 1000);
+                    if (!data.done) setTimeout(() => pollChatEvents(chatId, next, 0, gen), 1000);
                 });
             })
             .catch(() => {
@@ -1782,7 +1864,7 @@
                 // the same silent spinner by another route.
                 const n = (retries || 0) + 1;
                 if (n > POLL_MAX_RETRIES) { chatSessionLost(chatId, 'agent unreachable'); return; }
-                setTimeout(() => pollChatEvents(chatId, cursor, n), 2000);
+                setTimeout(() => pollChatEvents(chatId, cursor, n, gen), 2000);
             });
         }
 
@@ -1828,6 +1910,12 @@
                         fbDiv.appendChild(btnDown);
                         msgEl.querySelector('.message-bubble').appendChild(fbDiv);
                     }
+                } else if (data.stopped) {
+                    // Stopped from another view of this turn: the panel on
+                    // another page, another tab (CFOP-889). This page's own
+                    // Stop draws the line itself and lets go of the turn
+                    // first, so its stop event never reaches here.
+                    addMessage('agent', 'Stopped.', 'error', 'none');
                 }
             } else if (type === 'confirm') {
                 document.getElementById('thinking').classList.remove('active');
@@ -2556,14 +2644,24 @@
                 if (r.ok) return r.json();
                 throw new Error('gone');
             }).then(data => {
-                // The seat first, so the chip is right even for a session
-                // with nothing in it yet (loadChatSession sets it again).
-                setChatLlm(data.llm || null);
-                if (data.messages && data.messages.length > 0) {
-                    loadChatSession(chatSessionId);
+                // An empty session keeps the welcome banner and only takes
+                // its seat, so the chip is right. One with rows, or with a
+                // turn running (CFOP-889), is drawn from this answer. It
+                // used to be asked for a second time: the whole transcript
+                // twice on every load, and the Ask panel loads this page
+                // on every navigation.
+                if ((data.messages && data.messages.length > 0) || data.active_chat_id) {
+                    showChatSession(data);
+                } else {
+                    setChatLlm(data.llm || null);
+                    loadChatSessions();
                 }
-                loadChatSessions();
-            }).catch(() => {
+            }, () => {
+                // The second argument, not a .catch: only a session that
+                // could not be read is replaced. Drawing happens in the
+                // handler above now, and a .catch here would answer a
+                // drawing error by starting a new session and losing the
+                // way back to this one.
                 createChatSession();
             });
         } else {
