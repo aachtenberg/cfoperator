@@ -151,6 +151,10 @@ _CHAT_RESULT_LIMIT = 2000
 # Argument values stored with a tool_call. Long enough that a SQL statement
 # survives whole; short of letting one call fill the JSONB row.
 _CHAT_ARG_LIMIT = 8000
+# How long a finished turn's events stay readable after its worker has
+# finished. Long enough for every page showing the turn to collect its last
+# events; the transcript is the record after that.
+_CHAT_TURN_KEEP_S = 300
 
 
 def chat_session_id(raw: Any) -> Optional[int]:
@@ -210,13 +214,19 @@ def chat_turn_stats(data: Any) -> Dict[str, Any]:
     return out
 
 
-def persist_chat_event(kb, session_id: Optional[int], evt: Dict[str, Any]) -> None:
+def persist_chat_event(kb, session_id: Optional[int], evt: Dict[str, Any],
+                       chat_id: Optional[str] = None) -> None:
     """Write one streamed chat event into the session transcript (CFOP-125).
 
     Called from the ``/api/chat`` worker as the event arrives, so a closed
     tab — or a pod that is replaced after this write — still has the row.
     The browser used to be the only writer, and it only wrote the assistant
     text, and only if it was still on the page when ``done`` arrived.
+
+    ``chat_id`` is the turn that produced the event, and every row written
+    here carries it (CFOP-889). A page that opens while the turn is still
+    running draws the turn from its events, so it has to be able to tell
+    this turn's rows from the rest of the transcript and leave them out.
 
     A missing session, or a failed write, leaves the live turn alone.
     """
@@ -226,6 +236,12 @@ def persist_chat_event(kb, session_id: Optional[int], evt: Dict[str, Any]) -> No
     data = (evt or {}).get('data') or {}
     if not isinstance(data, dict):
         data = {}
+
+    def row(**fields: Any) -> Dict[str, Any]:
+        if chat_id:
+            fields['chat_id'] = chat_id
+        return fields
+
     try:
         if kind == 'tool_call':
             tool = str(data.get('tool') or '')
@@ -242,20 +258,20 @@ def persist_chat_event(kb, session_id: Optional[int], evt: Dict[str, Any]) -> No
                 rendered = str(args)
             text = f"{tool} {rendered}" if rendered and rendered not in ('{}', '') else tool
             kb.append_chat_message(session_id, 'tool_call', text,
-                                    extra={'tool': tool, 'args': args})
+                                    extra=row(tool=tool, args=args))
         elif kind == 'tool_result':
             tool = str(data.get('tool') or '')
             result = data.get('result')
             text = result if isinstance(result, str) else json.dumps(result, default=str, ensure_ascii=False)
             text = text[:_CHAT_RESULT_LIMIT]
             kb.append_chat_message(session_id, 'tool_result', text,
-                                    extra={'tool': tool, 'result': text})
+                                    extra=row(tool=tool, result=text))
         elif kind == 'done':
             if data.get('stopped'):
                 # Not an assistant turn. Reload must not hand "Stopped."
                 # back to the model as something it said.
                 kb.append_chat_message(session_id, 'assistant', 'Stopped.',
-                                        extra={'stopped': True})
+                                        extra=row(stopped=True))
                 return
             response = data.get('response') or ''
             if not isinstance(response, str):
@@ -265,14 +281,14 @@ def persist_chat_event(kb, session_id: Optional[int], evt: Dict[str, Any]) -> No
                     session_id, 'assistant', response,
                     backend=str(data.get('backend') or ''),
                     model=str(data.get('model') or ''),
-                    extra=chat_turn_stats(data) or None,
+                    extra=row(**chat_turn_stats(data)) or None,
                 )
         elif kind == 'error':
             err = data.get('error') or ''
             if not isinstance(err, str):
                 err = str(err)
             if err:
-                kb.append_chat_message(session_id, 'error', err)
+                kb.append_chat_message(session_id, 'error', err, extra=row() or None)
         elif kind == 'confirm':
             # CFOP-442: the question an admin was asked, as a tool row, so a
             # reloaded transcript shows what was put in front of them.
@@ -280,13 +296,13 @@ def persist_chat_event(kb, session_id: Optional[int], evt: Dict[str, Any]) -> No
                     'reason': str(data.get('reason') or '')}
             kb.append_chat_message(session_id, 'tool_call',
                                    f"confirm {json.dumps(args, ensure_ascii=False)}",
-                                   extra={'tool': 'confirm', 'args': args})
+                                   extra=row(tool='confirm', args=args))
         elif kind == 'confirm_result':
             decision = str(data.get('decision') or '')
             by = str(data.get('by') or '')
             text = f"{decision} by {by}" if by else decision
             kb.append_chat_message(session_id, 'tool_result', text,
-                                   extra={'tool': 'confirm', 'result': text})
+                                   extra=row(tool='confirm', result=text))
     except Exception as e:
         logger.warning("Could not persist chat %s event: %s", kind, e)
 
@@ -1668,6 +1684,20 @@ class WebServer:
 
             chat_id = str(uuid.uuid4())[:8]
             with self._sessions_lock:
+                # Finished turns leave here, when the next one starts, and by
+                # when their worker finished (CFOP-889). They used to leave
+                # inside the events poll, on the first poll that saw `done`
+                # more than five minutes after the turn STARTED. One page
+                # watched a turn then. Now a second can join it, and for a
+                # turn that ran longer than five minutes the first page to
+                # see the end deleted it from under the other, which was
+                # told the agent had restarted and the turn was lost. (For
+                # a shorter turn that poll never came again, so nothing was
+                # removed at all.)
+                cutoff = time.time() - _CHAT_TURN_KEEP_S
+                for old in [cid for cid, turn in self._chat_sessions.items()
+                            if turn.get('settled_at') is not None and turn['settled_at'] < cutoff]:
+                    del self._chat_sessions[old]
                 self._chat_sessions[chat_id] = {
                     'events': [],
                     'cursor': 0,
@@ -1677,6 +1707,11 @@ class WebServer:
                     # Host-write questions this turn asked (CFOP-442): the
                     # confirm route answers only these, and Stop declines them.
                     'confirms': set(),
+                    # The transcript this turn writes into, and when its
+                    # worker finished writing (CFOP-889): what lets a page
+                    # that did not start the turn find it and join it.
+                    'session_id': session_id,
+                    'settled_at': None,
                 }
 
             def run_chat():
@@ -1727,9 +1762,9 @@ class WebServer:
                         # at the end of the turn — a restart mid-exec keeps
                         # the command that already went out.
                         if stop_evt is not None:
-                            persist_chat_event(self.operator.kb, session_id, stop_evt)
+                            persist_chat_event(self.operator.kb, session_id, stop_evt, chat_id)
                             return
-                        persist_chat_event(self.operator.kb, session_id, evt)
+                        persist_chat_event(self.operator.kb, session_id, evt, chat_id)
                 except Exception as e:
                     logger.error(f"Chat session {chat_id} failed: {e}", exc_info=True)
                     err_evt = {'event': 'error', 'data': {'error': str(e)}}
@@ -1738,8 +1773,18 @@ class WebServer:
                         if session:
                             session['events'].append(err_evt)
                             session['done'] = True
-                    persist_chat_event(self.operator.kb, session_id, err_evt)
+                    persist_chat_event(self.operator.kb, session_id, err_evt, chat_id)
                 finally:
+                    # Settled only now, after the last row is written, not when
+                    # `done` was set: the final event is appended under the lock
+                    # and its row is written after, outside it. A page loading
+                    # in between would be told nothing is running and be handed
+                    # a transcript without the answer (CFOP-889). Before the
+                    # close below, which may take a while or raise.
+                    with self._sessions_lock:
+                        session = self._chat_sessions.get(chat_id)
+                        if session is not None:
+                            session['settled_at'] = time.time()
                     # Closing the generator raises GeneratorExit at its current
                     # yield point, unwinding the tool-iteration loop so a stopped
                     # chat stops calling the LLM instead of running to completion.
@@ -1765,10 +1810,7 @@ class WebServer:
                 new_events = session['events'][cursor:]
                 new_cursor = len(session['events'])
                 done = session['done']
-
-                # Clean up old sessions (>5 min after done)
-                if done and time.time() - session['created'] > 300:
-                    del self._chat_sessions[chat_id]
+                # Not removed here: see where a turn is created.
 
             return jsonify({
                 'events': new_events,
@@ -1900,12 +1942,48 @@ class WebServer:
             logger.info(f"Chat session {session_id} seat set from the console: {llm}")
             return jsonify({'success': True, 'llm': llm})
 
+        def _active_chat_id(session_id):
+            """The turn still running against this transcript, or None.
+            The newest, should two pages have each started one.
+
+            Not a turn that was stopped. The worker only sees a Stop at its
+            next event, which can be a whole model call away, and until then
+            the turn is neither done nor settled. The operator ended it; the
+            next page they open must not show it as running again."""
+            with self._sessions_lock:
+                live = [(turn['created'], chat_id)
+                        for chat_id, turn in self._chat_sessions.items()
+                        if turn.get('session_id') == session_id
+                        and turn.get('settled_at') is None and not turn.get('cancelled')]
+            return max(live)[1] if live else None
+
+        # active_chat_id (CFOP-889) is the turn a page should join: the chat
+        # page is loaded afresh by the Ask panel's full-page link, by a
+        # reload, and by every rail click with the panel open, and a page
+        # that only drew the stored rows showed a turn in flight as a dead
+        # transcript until the next refresh.
+        #
+        # Asked on both sides of the transcript read, because a turn can
+        # end or begin while that read is out.
+        #
+        # Before: a turn running then is one the page can join and draw from
+        # its events, whatever the transcript read catches. Asked only after,
+        # a turn that ended in between would be "nothing running" next to a
+        # transcript read before its answer was written.
+        #
+        # After: a turn that began in between has its question in the
+        # transcript already (the page stores it first). Asked only before,
+        # that is "nothing running" next to an unanswered question, and the
+        # page never joins (review on #397). The later answer wins when it
+        # names a turn; the earlier one stands when the turn has gone.
         @self.app.route('/api/chat-sessions/<int:session_id>')
         def get_chat_session(session_id):
             try:
+                active = _active_chat_id(session_id)
                 session = self.operator.kb.get_chat_session(session_id)
                 if not session:
                     return jsonify({'error': 'Session not found'}), 404
+                session['active_chat_id'] = _active_chat_id(session_id) or active
                 return jsonify(session)
             except Exception as e:
                 return jsonify({'error': str(e)}), 500
